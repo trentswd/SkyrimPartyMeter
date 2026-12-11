@@ -1,0 +1,19 @@
+Skyrim Party Meter
+
+Party Meter is distributed under GPL-3.0-or-later with the Modding Exception.
+See COPYING and EXCEPTIONS.md for the terms.
+
+FloatingDamageNG by alandtse and contributors inspired the capture work.
+The early adapter adapted capture hook sites from FloatingDamageNG v1.8.0
+(95d36e79ad6b90c158312596d1d2e203a0953607).
+Copyright (c) 2026 FloatingDamageNG contributors.
+The settlement callbacks and direct-hook installation were reworked in 0.1.19.
+
+The party rankings and report navigation draw inspiration from DD2 Team
+Damage Meter, Skada, Recount, Details! and Advanced Combat Tracker.
+SKSE and SKSE Menu Framework provide the in-game plugin and UI interfaces.
+
+CommonLibSSE-NG, the HDE64 decoder distributed with MinHook, DirectXTK,
+DirectXMath, rapidcsv, nlohmann/json, zlib, spdlog and fmt are credited
+in the bundled third-party notices. The source companion identifies their
+build inputs. The Windows builds use Microsoft's system SQLite library.

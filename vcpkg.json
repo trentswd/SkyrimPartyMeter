@@ -1,0 +1,52 @@
+{
+  "name": "skyrim-party-meter",
+  "version-semver": "0.1.49",
+  "builtin-baseline": "177e8175121536d414f405ed8b3099b325a42638",
+  "dependencies": [
+    "directxmath",
+    "directxtk",
+    "fmt",
+    "nlohmann-json",
+    "rapidcsv",
+    "spdlog",
+    "zlib"
+  ],
+  "overrides": [
+    {
+      "name": "directxmath",
+      "version": "2025-04-03"
+    },
+    {
+      "name": "directxtk",
+      "version": "2025-10-27"
+    },
+    {
+      "name": "fmt",
+      "version": "12.1.0"
+    },
+    {
+      "name": "nlohmann-json",
+      "version": "3.12.0#1"
+    },
+    {
+      "name": "rapidcsv",
+      "version": "8.90"
+    },
+    {
+      "name": "spdlog",
+      "version": "1.16.0"
+    },
+    {
+      "name": "vcpkg-cmake",
+      "version": "2025-08-07"
+    },
+    {
+      "name": "vcpkg-cmake-config",
+      "version": "2026-07-21"
+    },
+    {
+      "name": "zlib",
+      "version": "1.3.2#3"
+    }
+  ]
+}
