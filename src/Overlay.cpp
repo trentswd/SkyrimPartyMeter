@@ -127,12 +127,14 @@ constexpr std::array totals{"hud.column.damage.total", "hud.column.taken.total",
 constexpr std::array peaks{"hud.column.damage.max", "hud.column.taken.max", "hud.column.healing.max", "hud.column.received.max",
     "menu.resource_breakdown"};
 constexpr Vec2 defaultPosition{26, 140}, defaultSize{520, 247};
+constexpr float minScale = 0.75F, maxScale = 2.0F;
 
 struct Preferences {
     Vec2 position{defaultPosition}, size{defaultSize};
     bool shown{true};
     unsigned key{7}, modifier{}, defaultMode{};
     float alpha{0.94F};
+    float scale{1.F};
     ArchiveLimits archive;
 } preferences;
 std::filesystem::path preferenceFile;
@@ -198,6 +200,7 @@ struct DetailLoad {
     std::filesystem::path database;
     std::string session;
     unsigned fight{};
+    std::size_t page{};
     std::optional<ArchivedDetail> data;
     std::atomic_bool ready{};
 };
@@ -208,7 +211,7 @@ void CALLBACK LoadArchivedDetail(PTP_CALLBACK_INSTANCE, void* context)
 {
     std::unique_ptr<std::shared_ptr<DetailLoad>> request(static_cast<std::shared_ptr<DetailLoad>*>(context));
     auto& load = **request;
-    try { load.data = BattleArchive(load.database).Detail(load.session, load.fight); }
+    try { load.data = BattleArchive(load.database).Detail(load.session, load.fight, load.page); }
     catch (const std::exception&) {}
     load.ready.store(true, std::memory_order_release);
 }
@@ -238,6 +241,42 @@ std::string Number(double amount)
     char buffer[48]{};
     std::snprintf(buffer, sizeof(buffer), amount != 0.0 && std::abs(amount) < 0.1 ? "%.3f" : "%.1f", amount);
     return unit ? Locales().Format(unit, {buffer}) : std::string{buffer};
+}
+
+std::string Percent(double numerator, double denominator)
+{
+    if (denominator <= 0) return T("detail.no_data");
+    return Locales().Format("number.percent", {Number(100 * numerator / denominator)});
+}
+
+std::string SkillCount(const Skill& skill)
+{
+    return Locales().Format(skill.OnlyTicks() ? "detail.tick_count" : "detail.event_count",
+        {std::to_string(skill.Count())});
+}
+
+std::string Average(const Skill& skill)
+{
+    return skill.Count() ? Number(skill.total / skill.Count()) : T("detail.no_data");
+}
+
+std::string Minimum(const Skill& skill)
+{
+    return skill.minimum ? Number(*skill.minimum) : T("detail.no_data");
+}
+
+std::string UnarmedAccuracy(const Member& member)
+{
+    const auto count = [&](const char* key) {
+        const auto it = member.melee.find(key);
+        return it == member.melee.end() ? 0u : it->second;
+    };
+    const auto misses = count("miss");
+    const auto resolved = count("resolved_releases");
+    if (!resolved || misses > resolved)
+        return misses ? Locales().Format("detail.unarmed_misses", {std::to_string(misses)}) : std::string{};
+    return Locales().Format("detail.unarmed_accuracy", {Percent(resolved - misses, resolved),
+        std::to_string(resolved - misses), std::to_string(resolved), std::to_string(misses)});
 }
 
 std::string ActorName(const Actor& actor)
@@ -335,7 +374,8 @@ void SavePreferences()
     staged += ".tmp";
     std::ofstream file(staged, std::ios::binary);
     file << Json{{"shown", preferences.shown}, {"hotkey", preferences.key}, {"modifier", preferences.modifier}, {"default_mode", preferences.defaultMode},
-        {"opacity", preferences.alpha}, {"position", {preferences.position.x, preferences.position.y}},
+        {"opacity", preferences.alpha}, {"scale", preferences.scale},
+        {"position", {preferences.position.x, preferences.position.y}},
         {"size", {preferences.size.x, preferences.size.y}}, {"archive_summaries", preferences.archive.summaries},
         {"archive_detailed", preferences.archive.detailed}}.dump(2) << '\n';
     file.close();
@@ -521,10 +561,13 @@ void MemberBreakdown(const Encounter& fight, const Member& member, unsigned mode
     std::vector<const SkillEntry*> skills;
     for (const auto& entry : member.skills) if (entry.first.starts_with(prefixes[mode])) skills.push_back(&entry);
     std::ranges::stable_sort(skills, std::greater{}, [](const SkillEntry* entry) { return entry->second.total; });
-    if (!skills.empty() && ui.table("##member-skills", 5, rowBackground | stretchProportional, {}, 0)) {
-        ui.columnSetup(T("menu.breakdown.skills"), widthStretch, 2.1F, 0);
-        for (auto key : {"menu.breakdown.total", "menu.breakdown.share", "menu.breakdown.hits", "menu.breakdown.maximum"})
+    const bool damage = mode < 2;
+    if (!skills.empty() && ui.table("##member-skills", damage ? 8 : 7, rowBackground | stretchProportional, {}, 0)) {
+        ui.columnSetup(T("menu.breakdown.skills"), widthStretch, 2.6F, 0);
+        for (auto key : {"menu.breakdown.total", "menu.breakdown.share", "menu.breakdown.count",
+                 "menu.breakdown.average", "menu.breakdown.minimum", "menu.breakdown.maximum"})
             ui.columnSetup(T(key), widthStretch, 1.0F, 0);
+        if (damage) ui.columnSetup(T("menu.breakdown.crit"), widthStretch, 1.1F, 0);
         ui.tableHeaders();
         for (const auto* entry : skills) {
             const auto& [key, skill] = *entry;
@@ -539,14 +582,22 @@ void MemberBreakdown(const Encounter& fight, const Member& member, unsigned mode
             ui.nextColumn();
             Text(Number(skill.total));
             ui.nextColumn();
-            Text(Locales().Format("menu.breakdown.percent", {Number(total > 0 ? 100 * skill.total / total : 0)}));
+            Text(Percent(skill.total, total));
             ui.nextColumn();
-            Text(Locales().Format("menu.breakdown.hit_ticks", {std::to_string(skill.hits), std::to_string(skill.ticks)}));
+            Text(SkillCount(skill));
+            ui.nextColumn();
+            Text(Average(skill));
+            ui.nextColumn();
+            Text(Minimum(skill));
             ui.nextColumn();
             Text(Number(skill.maximum));
             if (ui.hovered(0) && ui.beginTooltip()) {
                 Text(MaximumName(skill));
                 ui.endTooltip();
+            }
+            if (damage) {
+                ui.nextColumn();
+                Text(Percent(skill.criticalHits, skill.physicalHits));
             }
         }
         ui.endTable();
@@ -584,13 +635,15 @@ void MemberBreakdown(const Encounter& fight, const Member& member, unsigned mode
         return MatchesDetail(record, member.actor.id, mode, state.actor, key, legacyName);
     });
     if (index.rows.empty()) {
-        Text(T("menu.breakdown.no_matches"));
+        Text(T(detailAvailable && sessions.DetailPages() > 1 ?
+            "menu.archive.segment_empty" : "menu.breakdown.no_matches"));
         return;
     }
     const auto seconds = [&](const Json& record) {
         return Number((std::max(fight.start, record.value("t", fight.start)) - fight.start) / 1000.0);
     };
-    Text(Locales().Format("menu.breakdown.coverage", {std::to_string(index.rows.size()), Number(index.total), seconds(fight.events.front())}));
+    Text(Locales().Format(detailAvailable && sessions.DetailPages() > 1 ?
+        "menu.archive.segment_matches" : "menu.breakdown.coverage", {std::to_string(index.rows.size()), Number(index.total), seconds(fight.events.front())}));
     const auto [first, last] = EventPage(index.rows.size(), state.page);
     for (auto i = first; i < last; ++i) {
         const auto& row = fight.events[index.rows[i]];
@@ -629,6 +682,7 @@ void MemberDetails(const Encounter& fight, Id selected, unsigned mode, bool deta
         } else {
             Text(T("detail.contact.empty"));
         }
+        Text(UnarmedAccuracy(member));
         if (member.swings || member.releases)
             Text(Locales().Format("detail.attempts",{std::to_string(member.swings),std::to_string(member.releases)}));
         if (member.contacts) Text(Locales().Format("detail.mitigation",{Number(member.resistedPhysical),
@@ -928,6 +982,13 @@ void Settings()
         ShowHudPage(HudPage::ranking);
         SavePreferences();
     }
+    float percent = preferences.scale * 100.F;
+    if (ui.slider(Label("menu.config.scale").c_str(), &percent, minScale * 100, maxScale * 100, "%.0f%%", 0)
+        && std::isfinite(percent)) {
+        preferences.scale = std::clamp(std::round(percent) / 100.F, minScale, maxScale);
+        resetLayout = true;
+        SavePreferences();
+    }
     float opacity = preferences.alpha * 100.F;
     if (ui.slider(Label("menu.config.opacity").c_str(), &opacity, 30.F, 100.F, "%.0f%%", 0)) {
         preferences.alpha = opacity / 100.F;
@@ -936,6 +997,7 @@ void Settings()
     if (ui.button(Label("menu.config.reset_layout").c_str(), {})) {
         preferences.position = defaultPosition;
         preferences.size = defaultSize;
+        preferences.scale = 1.F;
         resetLayout = true;
         SavePreferences();
     }
@@ -956,6 +1018,17 @@ void Settings()
     if (saveFailed) Text(T("menu.config.save_failed"));
 }
 
+// Keep layout and saved dimensions in 100% units. Window position and dragging use screen pixels.
+Vec2 Pixels(Vec2 units)
+{
+    return {units.x * preferences.scale, units.y * preferences.scale};
+}
+
+Vec2 LayoutUnits(Vec2 pixels)
+{
+    return {pixels.x / preferences.scale, pixels.y / preferences.scale};
+}
+
 void RecordLayout(bool mouseDown, bool useFramework)
 {
     if (useFramework) {
@@ -963,9 +1036,12 @@ void RecordLayout(bool mouseDown, bool useFramework)
         ui.getPosition(&position);
         ui.getSize(&size);
         const auto changed = [](Vec2 a, Vec2 b) { return std::abs(a.x - b.x) > 1 || std::abs(a.y - b.y) > 1; };
-        if (changed(position, preferences.position) || changed(size, preferences.size)) {
+        if (changed(position, preferences.position)) {
             preferences.position = position;
-            preferences.size = size;
+            dirtyLayout = true;
+        }
+        if (changed(size, Pixels(preferences.size))) {
+            preferences.size = LayoutUnits(size);
             dirtyLayout = true;
         }
     }
@@ -990,22 +1066,39 @@ constexpr unsigned activeSignal = Color(173, 211, 163);
 constexpr std::array accents{Color(131, 197, 240), Color(242, 173, 130), Color(139, 212, 180),
     Color(142, 209, 181), Color(196, 183, 241)};
 
+Vec2 HudCursor()
+{
+    Vec2 pos;
+    ui.cursor(&pos);
+    return LayoutUnits(pos);
+}
+
+void HudSpace(Vec2 size)
+{
+    ui.dummy(Pixels(size));
+}
+
+void HudRect(DrawList* list, Vec2 start, Vec2 end, unsigned color, float radius)
+{
+    ui.rectangle(list, Pixels(start), Pixels(end), color, radius * preferences.scale, 0);
+}
+
 struct HudHit { bool clicked{}, hovered{}, held{}; };
 
 HudHit HudItem(const char* id, Vec2 size, bool interactive)
 {
     if (!interactive) {
-        ui.dummy(size);
+        HudSpace(size);
         return {};
     }
-    const bool clicked = ui.invisible(id, size, 0);
+    const bool clicked = ui.invisible(id, Pixels(size), 0);
     return {clicked, ui.hovered(0), ui.itemActive()};
 }
 float TextWidth(std::string_view text)
 {
     Vec2 size;
     if (!text.empty()) ui.textSize(&size, text.data(), text.data() + text.size(), false, -1);
-    return size.x;
+    return size.x / preferences.scale;
 }
 
 bool HudCell(DrawList* list, Vec2 pos, float width, float height, std::string_view text, unsigned color, bool right = false)
@@ -1034,8 +1127,8 @@ bool HudCell(DrawList* list, Vec2 pos, float width, float height, std::string_vi
         measured = TextWidth(text);
     }
     if (right) pos.x += std::max(0.0F, width - measured);
-    pos.y += std::floor((height - ui.fontSize()) * 0.5F);
-    ui.paintText(list, pos, color, text.data(), text.data() + text.size());
+    pos.y += std::floor((height - ui.fontSize() / preferences.scale) * 0.5F);
+    ui.paintText(list, Pixels(pos), color, text.data(), text.data() + text.size());
     return clipped;
 }
 
@@ -1050,8 +1143,7 @@ std::string Duration(const Encounter& encounter)
 
 void HudHeading(const Encounter* encounter, const HudSnapshot& snapshot, bool partial, bool interactive, float width)
 {
-    Vec2 pos;
-    ui.cursor(&pos);
+    auto pos = HudCursor();
     auto* list = ui.drawList();
     const bool canSwitch = interactive && snapshot.current && snapshot.previous;
     const auto control = canSwitch ? Locales().Get(livePrevious ? "hud.live.show_current" : "hud.live.show_previous") :
@@ -1062,18 +1154,18 @@ void HudHeading(const Encounter* encounter, const HudSnapshot& snapshot, bool pa
         Locales().Format("hud.live.last", {encounter->Title()});
     const unsigned signal = !snapshot.activeSeats || partial ? accents[1] : encounter && encounter->reason.empty() ? activeSignal : muted;
     const float center = pos.y + headingHeight * 0.5F;
-    ui.rectangle(list, {pos.x + 2, center - 3}, {pos.x + 8, center + 3}, signal, 3, 0);
+    HudRect(list, {pos.x + 2, center - 3}, {pos.x + 8, center + 3}, signal, 3);
     const auto durationWidth = TextWidth(duration);
     const float titleX = pos.x + 16 + (duration.empty() ? 0 : durationWidth + 12);
     const float actionWidth = control.empty() ? 0 : std::min(TextWidth(control) + 14, width * 0.32F);
     const float headingWidth = actionWidth > 0 ? width - actionWidth - 8 : width;
     HudCell(list, {pos.x + 16, pos.y}, durationWidth, headingHeight, duration, signal);
     const bool clipped = HudCell(list, {titleX, pos.y}, pos.x + headingWidth - titleX - 4, headingHeight, title, ink);
-    ui.rectangle(list, {pos.x, pos.y + headingHeight - 1}, {pos.x + width, pos.y + headingHeight}, border, 0, 0);
+    HudRect(list, {pos.x, pos.y + headingHeight - 1}, {pos.x + width, pos.y + headingHeight}, border, 0);
 
     if (!interactive) {
         HudCell(list, {pos.x + width - actionWidth, pos.y}, actionWidth - 4, headingHeight, control, muted, true);
-        ui.dummy({width, headingHeight});
+        HudSpace({width, headingHeight});
         return;
     }
     const auto header = HudItem("##dragHeader", {headingWidth, headingHeight}, interactive);
@@ -1089,15 +1181,15 @@ void HudHeading(const Encounter* encounter, const HudSnapshot& snapshot, bool pa
         ui.endTooltip();
     }
     if (canSwitch) {
-        ui.sameLine(0, 8);
+        ui.sameLine(0, 8 * preferences.scale);
         const auto left = pos.x + width - actionWidth;
         const auto hit = HudItem("##switchEncounter", {actionWidth, headingHeight}, interactive);
         if (hit.clicked) {
             livePrevious = !livePrevious;
             ShowHudPage(HudPage::ranking);
         }
-        ui.rectangle(list, {left, pos.y + 3}, {pos.x + width, pos.y + headingHeight - 4},
-            hit.hovered ? hoverFill : headerFill, 4, 0);
+        HudRect(list, {left, pos.y + 3}, {pos.x + width, pos.y + headingHeight - 4},
+            hit.hovered ? hoverFill : headerFill, 4);
         HudCell(list, {left + 7, pos.y}, actionWidth - 14, headingHeight, control, ink);
     }
 }
@@ -1137,34 +1229,33 @@ double HudRanking(const Encounter& fight, bool interactive, float width, std::si
         : ColumnLabels{member, totals[liveMode], rates[liveMode], showPeak ? peaks[liveMode] : nullptr, nullptr};
     const auto peakColumn = showPeak ? (wide ? 4u : 3u) : 0u;
     auto* list = ui.drawList();
-    Vec2 pos;
-    ui.cursor(&pos);
+    auto pos = HudCursor();
     const auto cell = [&](unsigned column, float height, std::string_view value, unsigned color) {
         const bool right = column != 0;
         return HudCell(list, {pos.x + x[column] * width + 6, pos.y},
             width * (x[column + 1] - x[column]) - 12, height, value, color, right);
     };
-    ui.rectangle(list, pos, {pos.x + width, pos.y + columnHeight}, headerFill, 0, 0);
+    HudRect(list, pos, {pos.x + width, pos.y + columnHeight}, headerFill, 0);
     for (unsigned i = 0; i < columns.size() && columns[i]; ++i) cell(i, columnHeight, T(columns[i]), muted);
-    ui.dummy({width, columnHeight});
+    HudSpace({width, columnHeight});
     bool alternate{};
     const auto first = hudPageIndex * capacity;
     const auto last = std::min(members.size(), first + capacity);
     for (auto index = first; index < last; ++index) {
         const auto* row = members[index];
-        ui.cursor(&pos);
+        pos = HudCursor();
         const auto hit = HudItem(("##member" + std::to_string(row->actor.id)).c_str(), {width, rowHeight}, interactive);
         if (hit.clicked && fight.id) ShowHudPage(HudPage::member, row->actor.id);
         const bool hovered = hit.hovered;
         const auto value = Metric(*row, liveMode);
         const auto fraction = static_cast<float>(top > 0 ? value / top : 0);
-        ui.rectangle(list, pos, {pos.x + width, pos.y + rowHeight},
-            hovered ? hoverFill : alternate ? alternateFill : rowFill, 0, 0);
+        HudRect(list, pos, {pos.x + width, pos.y + rowHeight},
+            hovered ? hoverFill : alternate ? alternateFill : rowFill, 0);
         alternate = !alternate;
         if (fraction > 0) {
             const auto barWidth = (width - 12) * fraction;
-            ui.rectangle(list, {pos.x + 6, pos.y + rowHeight - 4}, {pos.x + 6 + barWidth, pos.y + rowHeight - 2},
-                (accents[liveMode] & 0x00ffffffu) | 0x99000000u, 1, 0);
+            HudRect(list, {pos.x + 6, pos.y + rowHeight - 4}, {pos.x + 6 + barWidth, pos.y + rowHeight - 2},
+                (accents[liveMode] & 0x00ffffffu) | 0x99000000u, 1);
         }
         const auto actor = ActorName(row->actor);
         const bool nameClipped = cell(0, rowHeight, actor, ink);
@@ -1207,8 +1298,7 @@ double HudRanking(const Encounter& fight, bool interactive, float width, std::si
 
 void HudPageControls(const Encounter* fight, HudPage page, std::size_t count, bool interactive, float width)
 {
-    Vec2 pos;
-    ui.cursor(&pos);
+    auto pos = HudCursor();
     auto* list = ui.drawList();
     const auto left = page != HudPage::ranking ? std::string(T("hud.page.back")) :
         fight && !fight->enemies.empty() ? Locales().Format("hud.live.enemies", {std::to_string(fight->enemies.size())}) : std::string{};
@@ -1216,28 +1306,28 @@ void HudPageControls(const Encounter* fight, HudPage page, std::size_t count, bo
     const auto nav = HudItem("##hudPageNavigate", {leftWidth, enemiesHeight}, interactive && !left.empty());
     if (nav.clicked && !left.empty()) ShowHudPage(page == HudPage::ranking ? HudPage::enemies : HudPage::ranking);
     if (!left.empty()) {
-        ui.rectangle(list, {pos.x, pos.y + 1}, {pos.x + leftWidth, pos.y + enemiesHeight - 2},
-            nav.hovered ? hoverFill : headerFill, 4, 0);
+        HudRect(list, {pos.x, pos.y + 1}, {pos.x + leftWidth, pos.y + enemiesHeight - 2},
+            nav.hovered ? hoverFill : headerFill, 4);
         HudCell(list, {pos.x + 6, pos.y}, leftWidth - 12, enemiesHeight, left, ink);
     }
     if (count < 2 || hudPage != page) return;
     const auto index = Locales().Format("hud.page.count", {std::to_string(hudPageIndex + 1), std::to_string(count)});
     constexpr float arrowWidth = 26;
-    const auto indexWidth = TextWidth(index) + 12;
+    const auto indexWidth = TextWidth(index) + 14;
     const auto rightWidth = indexWidth + arrowWidth * 2;
     if (rightWidth > width - leftWidth) return;
-    ui.sameLine(0, width - leftWidth - rightWidth);
+    ui.sameLine(0, (width - leftWidth - rightWidth) * preferences.scale);
     const auto arrow = [&](const char* id, const char* key, float x, bool enabled) {
         const Vec2 start{x, pos.y};
         const auto hit = HudItem(id, {arrowWidth, enemiesHeight}, interactive && enabled);
-        if (hit.hovered && enabled) ui.rectangle(list, start, {x + arrowWidth, pos.y + enemiesHeight}, hoverFill, 4, 0);
+        if (hit.hovered && enabled) HudRect(list, start, {x + arrowWidth, pos.y + enemiesHeight}, hoverFill, 4);
         HudCell(list, {x + 7, pos.y}, arrowWidth - 12, enemiesHeight, T(key), enabled ? ink : muted);
         return hit.clicked && enabled;
     };
     const float x = pos.x + width - rightWidth;
     const bool previous = arrow("##hudPrevious", "hud.page.previous", x, hudPageIndex > 0);
     ui.sameLine(0, 0);
-    ui.dummy({indexWidth, enemiesHeight});
+    HudSpace({indexWidth, enemiesHeight});
     HudCell(list, {x + arrowWidth + 6, pos.y}, indexWidth - 12, enemiesHeight, index, muted);
     ui.sameLine(0, 0);
     const bool next = arrow("##hudNext", "hud.page.next", pos.x + width - arrowWidth, hudPageIndex + 1 < count);
@@ -1245,7 +1335,12 @@ void HudPageControls(const Encounter* fight, HudPage page, std::size_t count, bo
     else if (next) ++hudPageIndex;
 }
 
-struct HudDetailRow { std::string label, amount, detail; };
+struct HudDetailRow {
+    std::string label, amount, detail;
+    const Skill* skill{};
+};
+
+constexpr float skillHeight = 40;
 
 std::vector<HudDetailRow> HudDetailRows(const Encounter& fight, HudPage page)
 {
@@ -1266,8 +1361,11 @@ std::vector<HudDetailRow> HudDetailRows(const Encounter& fight, HudPage page)
             std::vector<const Skill*> skills;
             for (const auto& [key, skill] : member.skills) if (key.starts_with(prefixes[liveMode])) skills.push_back(&skill);
             std::ranges::stable_sort(skills, std::greater{}, &Skill::total);
-            for (const auto* skill : skills) rows.push_back({SkillName(*skill), Number(skill->total),
-                Locales().Format("hud.page.skill_stats", {std::to_string(skill->hits), std::to_string(skill->ticks), Number(skill->maximum)})});
+            for (const auto* skill : skills) rows.push_back({{}, {}, {}, skill});
+            if (liveMode == 0) {
+                auto accuracy = UnarmedAccuracy(member);
+                if (!accuracy.empty()) rows.push_back({std::move(accuracy), {}, {}});
+            }
             if (const auto* peak = LargestSkill(member, liveMode))
                 rows.push_back({Locales().Format("hud.breakdown.peak", {MaximumName(*peak), Number(peak->maximum)}), {}, {}});
             if (liveMode == 0 && member.contacts) rows.push_back({Locales().Format("detail.contact.rate", {
@@ -1282,42 +1380,128 @@ std::vector<HudDetailRow> HudDetailRows(const Encounter& fight, HudPage page)
     return rows;
 }
 
-void DrawHudDetail(const Encounter& fight, HudPage page, const std::vector<HudDetailRow>& rows, float width, std::size_t capacity)
+struct HudSkillText {
+    std::string label, count, share, amount;
+};
+
+struct HudSkillColumns {
+    float label{}, count{}, share{}, amount{};
+
+    void Measure(const HudSkillText& text)
+    {
+        label = std::max(label, TextWidth(text.label));
+        count = std::max(count, TextWidth(text.count));
+        share = std::max(share, TextWidth(text.share));
+        amount = std::max(amount, TextWidth(text.amount));
+    }
+
+    void Fit(float width)
+    {
+        // Reserve at least a third of a narrow row for the name, even with long translations.
+        const float available = width - 12;
+        const float budget = available * .66F;
+        const float sum = count + share + amount;
+        // Tighten spacing before shortening a name. Leave one unit for rounding at fractional scales.
+        const float gap = std::clamp((std::min(budget, available - label - 1) - sum) / 3, 7.F, 14.F);
+        const float scale = sum > 0 ? std::min(1.F, (budget - 3 * gap) / sum) : 1.F;
+        count = count * scale + gap;
+        share = share * scale + gap;
+        amount = amount * scale + gap;
+    }
+};
+
+void DrawHudSkill(DrawList* list, Vec2 pos, float width, const Skill& skill, double total,
+    const HudSkillText& text, const HudSkillColumns& columns, std::size_t index, bool interactive)
+{
+    const auto hit = HudItem(("##detail" + std::to_string(index)).c_str(), {width, skillHeight}, interactive);
+    HudRect(list, pos, {pos.x + width, pos.y + skillHeight},
+        hit.hovered ? hoverFill : (index % 2 ? alternateFill : rowFill), 0);
+    const auto& [label, count, share, amount] = text;
+    const auto accent = accents[liveMode];
+    const float end = pos.x + width - 6;
+    const float amountX = end - columns.amount;
+    const float shareX = amountX - columns.share;
+    const float countX = shareX - columns.count;
+    bool clipped = HudCell(list, {pos.x + 6, pos.y}, countX - pos.x - 6, 20, label, ink);
+    clipped |= HudCell(list, {countX + 4, pos.y}, columns.count - 4, 20, count, muted, true);
+    clipped |= HudCell(list, {shareX + 4, pos.y}, columns.share - 4, 20, share, accent, true);
+    clipped |= HudCell(list, {amountX + 4, pos.y}, columns.amount - 4, 20, amount, ink, true);
+    const auto stats = Locales().Format("hud.skill.range", {Average(skill), Minimum(skill), Number(skill.maximum)});
+    const auto crit = liveMode < 2 ? Locales().Format("hud.skill.crit", {Percent(skill.criticalHits, skill.physicalHits)}) : std::string{};
+    const float critWidth = crit.empty() ? 0 : std::min(width * .33F, TextWidth(crit) + 8);
+    clipped |= HudCell(list, {pos.x + 6, pos.y + 19}, width - 12 - critWidth, 18, stats, muted);
+    clipped |= HudCell(list, {end - critWidth, pos.y + 19}, critWidth, 18, crit, muted, true);
+    if (total > 0 && skill.total > 0) {
+        const float bar = (width - 12) * static_cast<float>(std::min(1.0, skill.total / total));
+        HudRect(list, {pos.x + 6, pos.y + skillHeight - 3}, {pos.x + 6 + bar, pos.y + skillHeight - 1}, accent, 0);
+    }
+    if (hit.hovered && (clipped || skill.physicalHits) && ui.beginTooltip()) {
+        Text(label);
+        Text(count + "   " + share + "   " + amount);
+        Text(stats);
+        if (skill.physicalHits) Text(Locales().Format("detail.skill_crit", {
+            Number(100.0 * skill.criticalHits / skill.physicalHits), std::to_string(skill.criticalHits),
+            std::to_string(skill.physicalHits)}));
+        ui.endTooltip();
+    }
+}
+
+void DrawHudDetail(const Encounter& fight, HudPage page, const std::vector<HudDetailRow>& rows, float width,
+    std::size_t capacity, bool interactive)
 {
     auto* list = ui.drawList();
-    Vec2 pos;
-    ui.cursor(&pos);
-    ui.rectangle(list, pos, {pos.x + width, pos.y + columnHeight}, headerFill, 0, 0);
+    auto pos = HudCursor();
+    HudRect(list, pos, {pos.x + width, pos.y + columnHeight}, headerFill, 0);
     const auto title = page == HudPage::enemies ? Locales().Format("hud.live.enemies", {std::to_string(fight.enemies.size())}) :
         ActorName(fight.members.at(liveMember).actor) + "  ·  " + T(metricNames[liveMode]);
     HudCell(list, {pos.x + 6, pos.y}, width - 12, columnHeight, title, accents[liveMode]);
-    ui.dummy({width, columnHeight});
+    HudSpace({width, columnHeight});
     const auto first = hudPageIndex * capacity;
-    for (auto index = first; index < std::min(rows.size(), first + capacity); ++index) {
-        ui.cursor(&pos);
+    const auto last = std::min(rows.size(), first + capacity);
+    const auto total = page == HudPage::member ? Metric(fight.members.at(liveMember), liveMode) : 0.0;
+    HudSkillColumns columns;
+    std::vector<HudSkillText> values;
+    for (auto index = first; index < last; ++index) {
+        if (const auto* skill = rows[index].skill) {
+            if (values.empty()) values.resize(last - first);
+            auto& text = values[index - first];
+            text.label = SkillName(*skill);
+            text.count = skill->OnlyTicks() ? SkillCount(*skill) :
+                Locales().Format("hud.skill.events", {std::to_string(skill->Count())});
+            text.share = Percent(skill->total, total);
+            text.amount = Number(skill->total);
+            columns.Measure(text);
+        }
+    }
+    columns.Fit(width);
+    for (auto index = first; index < last; ++index) {
+        pos = HudCursor();
         const auto& row = rows[index];
-        ui.rectangle(list, pos, {pos.x + width, pos.y + rowHeight}, index % 2 ? alternateFill : rowFill, 0, 0);
+        if (row.skill) {
+            DrawHudSkill(list, pos, width, *row.skill, total, values[index - first], columns, index, interactive);
+            continue;
+        }
+        HudRect(list, pos, {pos.x + width, pos.y + rowHeight}, index % 2 ? alternateFill : rowFill, 0);
         const float detailWidth = row.detail.empty() ? 0 : std::min(width * .46F, TextWidth(row.detail) + 12);
         const float amountWidth = row.amount.empty() ? 0 : std::min(width * .21F, TextWidth(row.amount) + 20);
         HudCell(list, {pos.x + 6, pos.y}, width - detailWidth - amountWidth - 12, rowHeight, row.label, ink);
         HudCell(list, {pos.x + width - detailWidth - amountWidth, pos.y}, amountWidth - 7, rowHeight, row.amount, accents[liveMode], true);
         HudCell(list, {pos.x + width - detailWidth + 5, pos.y}, detailWidth - 10, rowHeight, row.detail, muted, true);
-        ui.dummy({width, rowHeight});
+        HudSpace({width, rowHeight});
     }
     if (rows.empty()) {
-        ui.cursor(&pos);
+        pos = HudCursor();
         HudCell(list, {pos.x + 6, pos.y}, width - 12, rowHeight, T("hud.breakdown.empty"), muted);
-        ui.dummy({width, rowHeight});
+        HudSpace({width, rowHeight});
     }
 }
 
 void HudFooter(const Encounter* fight, double total, bool interactive, float width)
 {
-    Vec2 start;
-    ui.cursor(&start);
+    auto start = HudCursor();
     auto* list = ui.drawList();
-    ui.rectangle(list, start, {start.x + width, start.y + 1}, border, 0, 0);
-    ui.dummy({1, footerHeight - tabHeight});
+    HudRect(list, start, {start.x + width, start.y + 1}, border, 0);
+    HudSpace({1, footerHeight - tabHeight});
     const auto selected = liveMode;
     std::array<float, modes.size()> widths{};
     float tabsWidth{};
@@ -1328,8 +1512,7 @@ void HudFooter(const Encounter* fight, double total, bool interactive, float wid
     constexpr auto allGaps = static_cast<float>(modes.size() - 1) * tabGap;
     const float scale = std::min(1.F, (width - allGaps) / tabsWidth);
     for (unsigned i = 0; i < modes.size(); ++i) {
-        Vec2 pos;
-        ui.cursor(&pos);
+        auto pos = HudCursor();
         const float box = widths[i] * scale;
         const auto hit = HudItem(("##hudMode" + std::to_string(i)).c_str(), {box, tabHeight}, interactive);
         if (hit.clicked) {
@@ -1337,10 +1520,10 @@ void HudFooter(const Encounter* fight, double total, bool interactive, float wid
             ShowHudPage(HudPage::ranking);
         }
         const bool hovered = hit.hovered;
-        if (i == selected || hovered) ui.rectangle(list, pos, {pos.x + box, pos.y + tabHeight},
-            hovered ? hoverFill : selectionFill, 4, 0);
+        if (i == selected || hovered) HudRect(list, pos, {pos.x + box, pos.y + tabHeight},
+            hovered ? hoverFill : selectionFill, 4);
         HudCell(list, {pos.x + 6, pos.y}, box - 12, tabHeight, T(modes[i]), i == selected ? accents[i] : muted);
-        if (i + 1 < modes.size()) ui.sameLine(0, tabGap);
+        if (i + 1 < modes.size()) ui.sameLine(0, tabGap * preferences.scale);
     }
     if (!fight) return;
     const float room = width - tabsWidth * scale - allGaps - 10;
@@ -1382,6 +1565,7 @@ void ConfigureOverlay(std::filesystem::path journalFolder, void (*request)())
     preferences.position = pair("position", defaultPosition, 0);
     preferences.size = pair("size", defaultSize, 100);
     preferences.alpha = number(field("opacity"), preferences.alpha, 0.30F, 1.0F);
+    preferences.scale = number(field("scale"), 1.F, minScale, maxScale);
     const auto modifier = field("modifier");
     if (modifier.is_number_integer() && modifier >= 0 && modifier < modifierNames.size()) preferences.modifier = modifier.get<unsigned>();
     const auto hotkey = field("hotkey");
@@ -1397,7 +1581,7 @@ void ConfigureOverlay(std::filesystem::path journalFolder, void (*request)())
     liveMode = preferences.defaultMode;
 }
 
-bool RegisterOverlay(void (*hud)(), void (*menu)())
+bool RegisterOverlay(void (*hud)(), void (*settings)(), void (*history)())
 {
     if (overlay) return true;
     if (!ui.Bind()) return false;
@@ -1405,8 +1589,11 @@ bool RegisterOverlay(void (*hud)(), void (*menu)())
     if (!overlay) return false;
     overlay->BlockUserInput.store(false);
     overlay->IsOpen.store(preferences.shown);
-    const auto path = Locales().Get("menu.framework.section") + "/" + Locales().Get("menu.framework.page");
-    ui.addPage(path.c_str(), menu);
+    const auto section = Locales().Get("menu.framework.section") + "/";
+    const auto settingsPath = section + Locales().Get("menu.framework.settings");
+    const auto historyPath = section + Locales().Get("menu.framework.history");
+    ui.addPage(settingsPath.c_str(), settings);
+    ui.addPage(historyPath.c_str(), history);
     return true;
 }
 
@@ -1468,46 +1655,47 @@ bool DrawOverlay(const HudSnapshot& snapshot, bool nativeMenuOpen)
         dirtyLayout = true;
     }
     if (resetLayout || dragging) ui.nextPosition(preferences.position, condAlways, {});
-    if (!interactive || resetLayout) ui.nextSize(preferences.size, condAlways);
+    if (!interactive || resetLayout) ui.nextSize(Pixels(preferences.size), condAlways);
     resetLayout = false;
-    ui.constrainSize(minSize, {FLT_MAX, FLT_MAX}, nullptr, nullptr);
+    ui.constrainSize(Pixels(minSize), {FLT_MAX, FLT_MAX}, nullptr, nullptr);
     ui.opacity(preferences.alpha);
     const auto baseFont = ui.fontSize();
     ui.styleColor(2, surface);           // ImGuiCol_WindowBg
     ui.styleColor(5, border);            // ImGuiCol_Border
-    ui.styleVec(2, {hudInset, hudInset}); // ImGuiStyleVar_WindowPadding
-    ui.styleFloat(3, 6);                 // ImGuiStyleVar_WindowRounding
+    ui.styleVec(2, Pixels({hudInset, hudInset})); // ImGuiStyleVar_WindowPadding
+    ui.styleFloat(3, 6 * preferences.scale); // ImGuiStyleVar_WindowRounding
     ui.styleFloat(4, 1);                 // ImGuiStyleVar_WindowBorderSize
     ui.styleVec(14, {0, 0});             // ImGuiStyleVar_ItemSpacing
     const int flags = noTitle | noSavedSettings | noMove | noCollapse | noFocusOnAppearing | noScrollbar | noScrollWithMouse |
         (interactive ? 0 : noInput | noResize);
     const bool visible = ui.begin(Label("hud.window").c_str(), nullptr, flags);
     if (visible) {
-        if (baseFont > 0) ui.fontScale(hudFont / baseFont);
+        if (baseFont > 0) ui.fontScale(hudFont * preferences.scale / baseFont);
         Vec2 available;
         ui.available(&available);
+        available = LayoutUnits(available);
         const bool partial = snapshot.activeSeats && (snapshot.activeSeats < captureSeatCount || !snapshot.nativeHealthWrite);
         HudHeading(fight, snapshot, partial, interactive, available.x);
         if (snapshot.activeSeats) {
             const auto page = hudPage;
             const auto detail = page == HudPage::ranking ? std::vector<HudDetailRow>{} : HudDetailRows(rows, page);
             const float bodyHeight = available.y - headingHeight - enemiesHeight - footerHeight;
-            const auto capacity = static_cast<std::size_t>(std::max(1.F, std::floor((bodyHeight - columnHeight) / rowHeight)));
+            const auto height = page == HudPage::member && liveMode < 4 ? skillHeight : rowHeight;
+            const auto capacity = static_cast<std::size_t>(std::max(1.F, std::floor((bodyHeight - columnHeight) / height)));
             const auto pages = PageCount(page == HudPage::ranking ? rows.members.size() : detail.size(), capacity);
             hudPageIndex = std::min(hudPageIndex, pages - 1);
-            Vec2 begin, end;
-            ui.cursor(&begin);
+            const auto begin = HudCursor();
             double total{};
             if (page == HudPage::ranking) total = HudRanking(rows, interactive, available.x, capacity);
             else {
-                DrawHudDetail(rows, page, detail, available.x, capacity);
+                DrawHudDetail(rows, page, detail, available.x, capacity, interactive);
                 for (const auto& [id, member] : rows.members) total += Metric(member, liveMode);
             }
-            ui.cursor(&end);
+            const auto end = HudCursor();
             const float remaining = bodyHeight - (end.y - begin.y);
-            if (remaining > 0) ui.dummy({1, remaining});
+            if (remaining > 0) HudSpace({1, remaining});
             if (page == hudPage) HudPageControls(fight, page, pages, interactive, available.x - 15);
-            else ui.dummy({1, enemiesHeight});
+            else HudSpace({1, enemiesHeight});
             HudFooter(fight, total, interactive, available.x - 15);
         } else Text(T("hud.hint.log"));
     }
@@ -1518,12 +1706,14 @@ bool DrawOverlay(const HudSnapshot& snapshot, bool nativeMenuOpen)
     return visible;
 }
 
-void DrawMenu(const Meter& live, unsigned activeSeats)
+void DrawSettings()
 {
-    if (ui.tree(Label("menu.config.title").c_str())) {
-        Settings();
-        ui.treePop();
-    }
+    Text(T("menu.config.title"));
+    Settings();
+}
+
+void DrawHistory(const Meter& live, unsigned activeSeats)
+{
     Text(T("menu.history.title"));
     PickSession();
     const Meter* view = &live;
@@ -1550,8 +1740,13 @@ void DrawMenu(const Meter& live, unsigned activeSeats)
     }
     if (detailLoad && detailLoad->ready.load(std::memory_order_acquire)) {
         if (detailLoad->session == sessions.ArchiveSession() && detailLoad->fight == fight->id) {
-            if (detailLoad->data) sessions.SetArchiveDetail(fight->id, std::move(*detailLoad->data));
-            else unavailableDetail = fight->id;
+            if (detailLoad->data) {
+                sessions.SetArchiveDetail(fight->id, std::move(*detailLoad->data));
+                browserBreakdown.filtered = {};
+                browserBreakdown.raw = {};
+                browserBreakdown.page = eventPage = 0;
+                unavailableDetail = 0;
+            } else unavailableDetail = fight->id;
         }
         detailLoad.reset();
     }
@@ -1577,14 +1772,28 @@ void DrawMenu(const Meter& live, unsigned activeSeats)
         return;
     }
     const bool archivedDetail = view != &live && sessions.HasArchivedDetail(fight->id);
-    if (archivedDetail && browserMember && fight->events.empty()) {
+    if (archivedDetail && browserMember) {
+        std::optional<std::size_t> requested;
         if (detailLoad) Text(T("menu.archive.detail_loading"));
-        else if (unavailableDetail == fight->id) Text(T("menu.archive.detail_unavailable"));
-        else if (ui.button(Label("menu.archive.load_detail").c_str(), {})) {
+        else if (!sessions.DetailOpen(fight->id)) {
+            if (ui.button(Label("menu.archive.load_detail").c_str(), {})) requested = 0;
+        } else if (sessions.DetailPages() > 1) {
+            const auto page = sessions.DetailPage();
+            Text(Locales().Format("menu.archive.segment", {std::to_string(page + 1), std::to_string(sessions.DetailPages())}));
+            if (page && ui.button(Label("menu.archive.earlier").c_str(), {})) requested = page - 1;
+            if (page + 1 < sessions.DetailPages()) {
+                if (page) ui.sameLine(0, -1);
+                if (ui.button(Label("menu.archive.later").c_str(), {})) requested = page + 1;
+            }
+        }
+        if (unavailableDetail == fight->id && !requested) Text(T("menu.archive.detail_unavailable"));
+        if (requested) {
             auto load = std::make_shared<DetailLoad>();
             load->database = sessions.ArchivePath();
             load->session = sessions.ArchiveSession();
             load->fight = fight->id;
+            load->page = *requested;
+            unavailableDetail = 0;
             auto request = std::make_unique<std::shared_ptr<DetailLoad>>(load);
             if (TrySubmitThreadpoolCallback(LoadArchivedDetail, request.get(), nullptr)) {
                 request.release();

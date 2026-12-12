@@ -30,6 +30,9 @@ public:
     bool HasArchivedDetail(unsigned encounter) const { return archivedDetails.contains(encounter); }
     std::string_view ArchiveSession() const { return archiveSession; }
     std::filesystem::path ArchivePath() const { return folder / battleArchiveName; }
+    bool DetailOpen(unsigned encounter) const { return openedDetail && openedDetail == encounter; }
+    std::size_t DetailPage() const { return detailPage; }
+    std::size_t DetailPages() const { return detailPages; }
     void SetArchiveDetail(unsigned encounter, ArchivedDetail detail);
 
 private:
@@ -42,6 +45,7 @@ private:
     std::unique_ptr<BattleArchive> archiveReader;
     unsigned archiveCursor{};
     unsigned openedDetail{};
+    std::size_t detailPage{}, detailPages{1};
     JournalState state{JournalState::idle};
     std::size_t lines{};
 };

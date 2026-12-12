@@ -50,6 +50,8 @@ void JournalHistory::Reset()
     archiveReader.reset();
     archiveCursor = 0;
     openedDetail = 0;
+    detailPage = 0;
+    detailPages = 1;
     state = JournalState::idle;
     lines = 0;
 }
@@ -147,6 +149,8 @@ void JournalHistory::SetArchiveDetail(unsigned encounter, ArchivedDetail detail)
         selected->reconciliation = std::move(detail.reconciliation);
         selected->meleeDetails = std::move(detail.melee);
         openedDetail = encounter;
+        detailPage = detail.page;
+        detailPages = detail.pages;
     }
 }
 }

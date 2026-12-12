@@ -25,6 +25,21 @@ constexpr bool IsMeleeTag(std::string_view tag, std::string_view lower)
     return true;
 }
 
+// Hand suffixes describe the attacking hand, not a directional power attack.
+// Keep the original event in the record, and match only complete known names.
+constexpr bool IsNormalMeleeStart(std::string_view tag)
+{
+    return IsMeleeTag(tag, "attackstart") || IsMeleeTag(tag, "attackstartleft") ||
+        IsMeleeTag(tag, "attackstartlefthand") || IsMeleeTag(tag, "attackstartrighthand") ||
+        IsMeleeTag(tag, "attackstarth2hleft") || IsMeleeTag(tag, "attackstarth2hright");
+}
+
+constexpr bool IsStandingPowerStart(std::string_view tag)
+{
+    return IsMeleeTag(tag, "attackpowerstartinplace") ||
+        IsMeleeTag(tag, "attackpowerstartinplacelefthand") || IsMeleeTag(tag, "attackpowerstartinplacerighthand");
+}
+
 constexpr MeleeSignal MeleeGraphSignal(std::string_view tag)
 {
     if (IsMeleeTag(tag, "attackstarth2hleft") || IsMeleeTag(tag, "attackstartlefthand"))

@@ -35,6 +35,10 @@ struct Skill {
     unsigned hits{};
     unsigned ticks{};
     unsigned physicalHits{}, criticalHits{};
+    std::optional<double> minimum;
+
+    unsigned Count() const { return hits + ticks; }
+    bool OnlyTicks() const { return ticks && !hits; }
 };
 
 struct Member {

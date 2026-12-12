@@ -1871,11 +1871,14 @@ void RequestBindingCheck()
     });
 }
 
+template<bool settings>
 void DrawMenuFrame() noexcept
 {
     try {
         std::unique_lock guard(meterMutex, std::try_to_lock);
-        if (guard.owns_lock()) DrawMenu(meter, captureSeats);
+        if (!guard.owns_lock()) return;
+        if constexpr (settings) DrawSettings();
+        else DrawHistory(meter, captureSeats);
     } catch (const std::exception& e) {
         static std::atomic_bool reported{};
         if (!reported.exchange(true)) SKSE::log::error("{}", Locales().Format("log.hud.draw_error", {e.what()}));
@@ -1884,7 +1887,7 @@ void DrawMenuFrame() noexcept
 
 void RegisterMenu()
 {
-    if (!hudReady && RegisterOverlay(DrawHudFrame, DrawMenuFrame)) {
+    if (!hudReady && RegisterOverlay(DrawHudFrame, DrawMenuFrame<true>, DrawMenuFrame<false>)) {
         hudReady = true;
         SKSE::log::info("{}", Locales().Get("log.hud.framework"));
     }
@@ -2894,7 +2897,7 @@ void Message(SKSE::MessagingInterface::Message* message)
 SKSE_PLUGIN_VERSION = [] {
     SKSE::PluginVersionData metadata{};
     metadata.PluginName("SkyrimPartyMeter");
-    metadata.PluginVersion(REL::Version{0, 1, 49, 0});
+    metadata.PluginVersion(REL::Version{0, 5, 0, 0});
     // The loader skips CompatibleVersions when a version-independence flag
     // is set. This plugin audits specific executables on both sides of 1.6.629.
     metadata.versionIndependenceEx = 0;
@@ -2933,7 +2936,7 @@ SKSE_PLUGIN_LOAD(const SKSE::LoadInterface* skse)
         spdlog::set_default_logger(std::make_shared<spdlog::logger>("SkyrimPartyMeter", file));
         spdlog::flush_on(spdlog::level::info);
     }
-    SKSE::log::info("[compat-runtime] meter=0.1.49 runtime={} skse_packed={:#x}", runtime.string("."), skse->SKSEVersion());
+    SKSE::log::info("[compat-runtime] meter=0.5.0 runtime={} skse_packed={:#x}", runtime.string("."), skse->SKSEVersion());
     compatibilitySamples = runtime.minor() == 5 || runtime.minor() == 6;
     const auto addressLibraryName = (runtime >= REL::Version{1, 6, 0, 0} ? "versionlib-" : "version-") +
         runtime.string() + ".bin";

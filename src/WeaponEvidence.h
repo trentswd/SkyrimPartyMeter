@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Localization.h"
+#include "MeleeAttempt.h"
 #include "Meter.h"
 #include "SourceEvidence.h"
 
@@ -10,12 +11,13 @@ inline Json AttackLabel(std::string_view tag, bool power, bool bash, bool ranged
     if (bash) return TextRef("combat.action.bash");
     if (ranged) return TextRef("combat.action.ranged");
     if (tag.starts_with("BFCO") || tag.starts_with("bfco")) return TextRef("combat.action.bfco", {tag});
-    if (!power) return TextRef(tag == "attackStart" || tag == "attackStartLeft" ? "combat.action.normal" : "combat.action.melee");
-    if (tag == "attackPowerStartInPlace") return TextRef("combat.action.power.standing");
-    if (tag == "attackPowerStartForward") return TextRef("combat.action.power.forward");
-    if (tag == "attackPowerStartBackward") return TextRef("combat.action.power.backward");
-    if (tag == "attackPowerStartLeft") return TextRef("combat.action.power.left");
-    if (tag == "attackPowerStartRight") return TextRef("combat.action.power.right");
+    if (!power) return TextRef(IsNormalMeleeStart(tag) ? "combat.action.normal" : "combat.action.melee");
+    if (IsStandingPowerStart(tag)) return TextRef("combat.action.power.standing");
+    if (IsMeleeTag(tag, "attackpowerstartforward")) return TextRef("combat.action.power.forward");
+    if (IsMeleeTag(tag, "attackpowerstartbackward") || IsMeleeTag(tag, "attackpowerstartback"))
+        return TextRef("combat.action.power.backward");
+    if (IsMeleeTag(tag, "attackpowerstartleft")) return TextRef("combat.action.power.left");
+    if (IsMeleeTag(tag, "attackpowerstartright")) return TextRef("combat.action.power.right");
     return TextRef("combat.action.power.unknown");
 }
 
@@ -101,7 +103,7 @@ public:
             row["attack_event"] = hit->ranged ? "" : tag;
             const auto spell = hit->attackSpell ? hit->attackSpell : it->attackSpell;
             row["attack_spell"] = hit->ranged ? 0u : spell;
-            if (spell && !hit->ranged && !hit->bash && hit->power && tag == "attackPowerStartInPlace")
+            if (spell && !hit->ranged && !hit->bash && hit->power && IsStandingPowerStart(tag))
                 chains.Attack({it->time,it->seq,it->source,it->target,spell});
         } else if (const auto spell = row.value("spell",0u)) {
             const auto t = row.at("t").get<Time>();

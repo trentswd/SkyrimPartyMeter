@@ -30,7 +30,7 @@ bool ArchiveWorker::Enqueue(Job job)
 
 void ArchiveWorker::Collect(Meter& meter, Time now, ArchiveLimits limits, bool force)
 {
-    constexpr Time checkpointInterval = 5000;
+    constexpr Time checkpointInterval = 2000;
     constexpr std::size_t checkpointRows = 1024;
     const auto date = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();

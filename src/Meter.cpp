@@ -62,6 +62,7 @@ void SkillTotal(Member& member, const Json& event, std::string_view category, co
     skill.nameText = event.value("skill_text", Json{});
     if (skill.name.empty() && skill.nameText.is_null()) skill.nameText = TextRef("combat.skill.unknown");
     skill.total += amount;
+    if (!skill.minimum || amount < *skill.minimum) skill.minimum = amount;
     if (amount > skill.maximum) {
         skill.maximum = amount;
         skill.maximumName = event.value("ability", std::string{});
@@ -75,7 +76,8 @@ void SkillTotal(Member& member, const Json& event, std::string_view category, co
             skill.maximumNameText = skill.nameText;
         }
     }
-    if (category == "damage" && event.value("hit_binding",std::string{}) == "native_write" && event.contains("critical")) {
+    if ((category == "damage" || category == "taken") &&
+        event.value("hit_binding", std::string{}) == "native_write" && event.contains("critical")) {
         ++skill.physicalHits;
         skill.criticalHits += event.at("critical").get<bool>();
     }
@@ -113,6 +115,7 @@ Json Encounter::Report(bool detail) const
                 {"max_name", Locales().Resolve(skill.maximumNameText, skill.maximumName)},
                 {"max_name_text", skill.maximumNameText}, {"hits", skill.hits}, {"ticks", skill.ticks},
                 {"physical_hits",skill.physicalHits},{"critical_hits",skill.criticalHits}});
+            if (skill.minimum) skills.back()["min"] = *skill.minimum;
         }
         const auto bound = member.BoundDamageHits();
         memberRows.push_back({{"actor", WriteActor(member.actor)}, {"damage", member.damage}, {"taken", member.taken},
@@ -203,7 +206,9 @@ Encounter Encounter::FromSummary(const Json& report)
                 row.at("name").get<std::string>(), row.at("max_name").get<std::string>(),
                 row.at("name_text"), row.at("max_name_text"), row.at("total").get<double>(),
                 row.at("max").get<double>(), row.at("hits").get<unsigned>(), row.at("ticks").get<unsigned>(),
-                row.value("physical_hits",0u),row.value("critical_hits",0u)});
+                row.value("physical_hits",0u), row.value("critical_hits",0u),
+                row.contains("min") && row.at("min").is_number() ?
+                    std::optional{row.at("min").get<double>()} : std::nullopt});
         }
         result.members.emplace(member.actor.id, std::move(member));
     }
@@ -738,6 +743,11 @@ void Meter::DrainMelee(bool finish)
             if (at < current->start && (result == "miss" || result == "unresolved")) continue;
             ++totals["attempts"];
             ++totals[result];
+            // One released punch can touch several actors. Blocked contact still lands.
+            if (row.contains("release_t") && row.value("contact_coverage", false) &&
+                !row.value("incomplete", false) && result != "unresolved") {
+                ++totals["resolved_releases"];
+            }
             if (row.at("blocked").get<bool>()) ++totals["any_blocked"];
             for (const auto& victim : row.at("victims")) {
                 if (victim.contains("contact_seq")) ++totals["linked_contacts"];

@@ -198,6 +198,8 @@ std::vector<MeleeLedger::Json> MeleeLedger::Drain(Tick now, bool finish)
             else if (blocked) outcome = "blocked";
             else if (!victims.empty()) outcome = "contact";
             else if (elapsed && punch.release && !punch.uncertain && punch.row.value("contact_coverage", false)) outcome = "miss";
+            // This is the completed punch, not the earlier pre-hit snapshot.
+            punch.row["released"] = punch.release.has_value();
             if (punch.release) punch.row["release_t"] = *punch.release;
             if (Hand(punch.row.value("attack_hand", "")) == 0 && (punch.hands == 1 || punch.hands == 2)) {
                 punch.row["attack_hand"] = HandName(punch.hands);

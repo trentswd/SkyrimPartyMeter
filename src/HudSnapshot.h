@@ -24,7 +24,7 @@ inline HudSnapshot CaptureHudSnapshot(const Meter& meter, unsigned activeSeats, 
                 .received=m.received,.overkill=m.overkill,.overheal=m.overheal,.friendly=m.friendly,
                 .unknownLoss=m.unknownLoss,.unknownGain=m.unknownGain,.skills=m.skills,.resources=m.resources,
                 .unknownWriters=m.unknownWriters,.contacts=m.contacts,.critical=m.critical,.blocked=m.blocked,.sneak=m.sneak,
-                .activeSeconds=m.activeSeconds,.peakSecond=m.peakSecond});
+                .melee=m.melee,.activeSeconds=m.activeSeconds,.peakSecond=m.peakSecond});
         }
         return summary;
     };

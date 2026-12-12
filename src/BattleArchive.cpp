@@ -12,9 +12,8 @@
 
 namespace party {
 namespace {
-// Positive high parts keep repetitive periodic ticks in their own retention budget.
+// Older archives stored repetitive periodic ticks separately under the same checkpoint index.
 constexpr sqlite3_int64 repeatPartBase = sqlite3_int64{1} << 60;
-constexpr unsigned repeatRows = archivedDetailRows / 5;
 constexpr unsigned maxDetailBytes = 64 * 1024 * 1024;
 
 void Check(sqlite3* db, int result, int expected = SQLITE_OK)
@@ -104,32 +103,7 @@ struct EncodedDetail {
     std::size_t rows{};
 };
 
-// Keep the largest actual tick per source, target and effect instance each second
-// in the ordinary stream. All other ticks remain individual rows in the bounded tail.
-std::vector<bool> RepeatedTicks(const std::vector<const Json*>& rows)
-{
-    using Stream = std::tuple<Time, Id, Id, Id, Id, unsigned, bool>;
-    std::map<Stream, std::size_t> peaks;
-    std::vector<bool> repeated(rows.size());
-    for (std::size_t i = 0; i < rows.size(); ++i) {
-        const auto& e = *rows[i];
-        if (!e.value("periodic", false) || e.value("av", std::string{}) != "health" ||
-            !e.value("effect", 0u) || !e.value("source", 0u) || e.value("source_evidence", std::string{}) != "engine" ||
-            e.value("native_source_conflict", false) || e.value("channel", std::string{}) != "effect") continue;
-        const double delta = e.at("delta").get<double>();
-        auto [entry, first] = peaks.try_emplace(Stream{e.at("t").get<Time>() / 1000, e.at("source").get<Id>(),
-            e.at("target").get<Id>(), e.value("spell", 0u), e.at("effect").get<Id>(), e.value("instance", 0u), delta > 0}, i);
-        if (first) continue;
-        auto& peak = entry->second;
-        if (std::abs(delta) > std::abs(rows[peak]->at("delta").get<double>())) {
-            repeated[peak] = true;
-            peak = i;
-        } else repeated[i] = true;
-    }
-    return repeated;
-}
-
-EncodedDetail DetailText(const std::vector<Json>& events, const std::vector<Json>& reconciliation, EncodedDetail* repeats = nullptr)
+EncodedDetail DetailText(const std::vector<Json>& events, const std::vector<Json>& reconciliation, bool compact = false)
 {
     if (events.empty() && reconciliation.empty()) return {};
     EncodedDetail result;
@@ -138,18 +112,15 @@ EncodedDetail DetailText(const std::vector<Json>& events, const std::vector<Json
         lane.text += '\n';
         ++lane.rows;
     };
-    if (repeats) {
+    if (compact) {
         std::deque<Json> batches;
-        const auto rows = CompactRegeneration(events, batches);
-        const auto repeated = RepeatedTicks(rows);
-        for (std::size_t i = 0; i < rows.size(); ++i) encode(repeated[i] ? *repeats : result, *rows[i]);
-        if (repeats->rows) repeats->text += '\n';
+        for (const auto* row : CompactRegeneration(events, batches)) encode(result, *row);
     } else {
         for (const auto& row : events) encode(result, row);
     }
     if (result.rows || !reconciliation.empty()) result.text += '\n';
     for (const auto& row : reconciliation) encode(result, row);
-    if (result.text.size() > maxDetailBytes || (repeats && repeats->text.size() > maxDetailBytes)) throw std::runtime_error("Archive detail batch exceeds size limit");
+    if (result.text.size() > maxDetailBytes) throw std::runtime_error("Archive detail batch exceeds size limit");
     return result;
 }
 }
@@ -205,9 +176,7 @@ void BattleArchive::Save(std::string_view session, std::int64_t updated, const J
         chunk.encoded.resize(size);
         return chunk;
     };
-    EncodedDetail repeated;
-    const auto eventRows = DetailText(detail.events, detail.reconciliation, &repeated);
-    const auto repeatedChunk = compress(repeated.text);
+    const auto eventRows = DetailText(detail.events, detail.reconciliation, true);
     const auto meleeRows = DetailText(detail.melee, {});
     const auto raw = compress(eventRows.text);
     const auto melee = compress(meleeRows.text);
@@ -241,7 +210,6 @@ void BattleArchive::Save(std::string_view session, std::int64_t updated, const J
     const auto save = [&](const Chunk& chunk, sqlite3_int64 key, std::size_t count) {
         if (chunk.encoded.empty()) return;
         // Negative parts share the existing transaction and detail-retention policy.
-        // Count each stream separately so unrelated battle events cannot evict punch records.
         auto insert = Prepare(db.get(), "INSERT OR IGNORE INTO fight_chunks(session,fight,part,rows,detail,raw_size) VALUES(?,?,?,?,?,?)");
         bindFight(insert.get());
         Check(db.get(), sqlite3_bind_int64(insert.get(), 3, key));
@@ -252,30 +220,7 @@ void BattleArchive::Save(std::string_view session, std::int64_t updated, const J
     };
     const auto index = static_cast<sqlite3_int64>(part);
     save(raw, index, eventRows.rows);
-    save(repeatedChunk, repeatPartBase + index, repeated.rows);
     save(melee, -index, meleeRows.rows);
-    const auto trimLane = [&](sqlite3_int64 low, sqlite3_int64 high, unsigned limit, bool descending) {
-        std::string sql = "DELETE FROM fight_chunks WHERE session=?1 AND fight=?2 AND part IN ("
-            "SELECT part FROM (SELECT part,SUM(rows) OVER (ORDER BY part ";
-        sql += descending ? "DESC" : "ASC";
-        sql += ")-rows AS newer FROM fight_chunks WHERE session=?1 AND fight=?2 AND part BETWEEN ?3 AND ?4) WHERE newer>=?5)";
-        auto trim = Prepare(db.get(), sql.c_str());
-        bindFight(trim.get());
-        Check(db.get(), sqlite3_bind_int64(trim.get(), 3, low));
-        Check(db.get(), sqlite3_bind_int64(trim.get(), 4, high));
-        Check(db.get(), sqlite3_bind_int(trim.get(), 5, limit));
-        Check(db.get(), sqlite3_step(trim.get()), SQLITE_DONE);
-    };
-    if (meleeRows.rows) trimLane(-repeatPartBase, -1, archivedMeleeRows, false);
-    if (repeated.rows) trimLane(repeatPartBase, 2 * repeatPartBase, repeatRows, true);
-    if (eventRows.rows || repeated.rows) {
-        auto used = Prepare(db.get(), "SELECT min(COALESCE(sum(rows),0),?3) FROM fight_chunks WHERE session=?1 AND fight=?2 AND part>=?4");
-        bindFight(used.get());
-        Check(db.get(), sqlite3_bind_int(used.get(), 3, repeatRows));
-        Check(db.get(), sqlite3_bind_int64(used.get(), 4, repeatPartBase));
-        Check(db.get(), sqlite3_step(used.get()), SQLITE_ROW);
-        trimLane(0, repeatPartBase - 1, archivedDetailRows - sqlite3_column_int(used.get(), 0), true);
-    }
     if (!external.encoded.empty()) {
         auto insert = Prepare(db.get(), "INSERT OR IGNORE INTO resource_chunks(session,fight,part,rows,detail,raw_size) VALUES(?,?,?,?,?,?)");
         bindFight(insert.get());
@@ -285,12 +230,6 @@ void BattleArchive::Save(std::string_view session, std::int64_t updated, const J
             static_cast<int>(external.encoded.size()), SQLITE_STATIC));
         Check(db.get(), sqlite3_bind_int64(insert.get(), 6, external.rawSize));
         Check(db.get(), sqlite3_step(insert.get()), SQLITE_DONE);
-        const auto trim = Prepare(db.get(), "DELETE FROM resource_chunks WHERE session=?1 AND fight=?2 AND part IN ("
-            " SELECT part FROM (SELECT part,SUM(rows) OVER (ORDER BY part DESC)-rows AS newer"
-            " FROM resource_chunks WHERE session=?1 AND fight=?2) WHERE newer>=?)");
-        bindFight(trim.get());
-        Check(db.get(), sqlite3_bind_int(trim.get(), 3, archivedExternalWriteRows));
-        Check(db.get(), sqlite3_step(trim.get()), SQLITE_DONE);
     }
     transaction.Commit();
 }
@@ -371,16 +310,58 @@ std::vector<ArchivedFight> BattleArchive::Fights(std::string_view session, unsig
     return result;
 }
 
-std::optional<ArchivedDetail> BattleArchive::Detail(std::string_view session, unsigned fight) const
+std::optional<ArchivedDetail> BattleArchive::Detail(std::string_view session, unsigned fight,
+    std::optional<std::size_t> page) const
 {
+    ArchivedDetail result;
+    const auto bindFight = [&](sqlite3_stmt* statement) {
+        Text(db.get(), statement, 1, session);
+        Check(db.get(), sqlite3_bind_int64(statement, 2, fight));
+    };
+    const bool windowed = page && hasChunks;
+    sqlite3_int64 first{}, last{};
+    if (windowed) {
+        // Read only metadata here. Keep every old peak/tick pair in the same window.
+        std::map<sqlite3_int64, std::size_t> counts;
+        auto parts = Prepare(db.get(), "SELECT part,rows FROM fight_chunks WHERE session=?1 AND fight=?2 AND part>=0");
+        bindFight(parts.get());
+        int status;
+        while ((status = sqlite3_step(parts.get())) == SQLITE_ROW) {
+            const auto part = sqlite3_column_int64(parts.get(), 0);
+            counts[part % repeatPartBase] += sqlite3_column_int64(parts.get(), 1);
+        }
+        Check(db.get(), status, SQLITE_DONE);
+        std::size_t used{};
+        for (const auto& [part, rows] : counts) {
+            if (used && used + rows > detailPageRows) {
+                ++result.pages;
+                used = 0;
+            }
+            if (result.pages - 1 == *page) {
+                if (!used) first = part;
+                last = part;
+            }
+            used += rows;
+        }
+        result.page = *page;
+    }
+    if (page && *page >= result.pages) return std::nullopt;
     std::string query = "SELECT detail,raw_size,0 AS part,0 AS lane FROM fights WHERE session=?1 AND fight=?2 AND detail IS NOT NULL";
-    if (hasChunks) query += " UNION ALL SELECT detail,raw_size,part,0 FROM fight_chunks WHERE session=?1 AND fight=?2";
-    if (hasExternalWrites) query += " UNION ALL SELECT detail,raw_size,part,1 FROM resource_chunks WHERE session=?1 AND fight=?2";
+    if (page && *page) query += " AND 0";
+    if (hasChunks) {
+        query += " UNION ALL SELECT detail,raw_size,part,0 FROM fight_chunks WHERE session=?1 AND fight=?2";
+        if (windowed) query += " AND (part BETWEEN ?3 AND ?4 OR part BETWEEN ?5 AND ?6)";
+    }
+    if (hasExternalWrites && !page) query += " UNION ALL SELECT detail,raw_size,part,1 FROM resource_chunks WHERE session=?1 AND fight=?2";
     query += " ORDER BY lane,part";
     const auto stmt = Prepare(db.get(), query.c_str());
-    Text(db.get(), stmt.get(), 1, session);
-    Check(db.get(), sqlite3_bind_int64(stmt.get(), 2, fight));
-    ArchivedDetail result;
+    bindFight(stmt.get());
+    if (windowed) {
+        Check(db.get(), sqlite3_bind_int64(stmt.get(), 3, first));
+        Check(db.get(), sqlite3_bind_int64(stmt.get(), 4, last));
+        Check(db.get(), sqlite3_bind_int64(stmt.get(), 5, repeatPartBase + first));
+        Check(db.get(), sqlite3_bind_int64(stmt.get(), 6, repeatPartBase + last));
+    }
     bool separateTicks{};
     int code;
     while ((code = sqlite3_step(stmt.get())) == SQLITE_ROW) {
