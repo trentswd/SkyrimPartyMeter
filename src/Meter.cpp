@@ -72,7 +72,8 @@ std::string SkillKey(const Json& event)
     return prefix + std::to_string(actionId) + '/' + action + '/' + skillName;
 }
 
-void SkillTotal(Member& member, const Json& event, std::string_view category, const std::string& identity, double amount)
+void SkillTotal(Member& member, const Json& event, std::string_view category, const std::string& identity, double amount,
+    PeriodicLedger& ledger, const PeriodicLedger::Change& update)
 {
     const auto key = std::string(category) + '/' + identity;
     auto& skill = member.skills[key];
@@ -90,7 +91,12 @@ void SkillTotal(Member& member, const Json& event, std::string_view category, co
         skill.recipients |= !source ? 3u : source == event.at("target").get<Id>() ? 1u : 2u;
     }
     skill.total += amount;
-    if (!skill.minimum || amount < *skill.minimum) skill.minimum = amount;
+    if (update.run) {
+        skill.applications += update.first;
+        skill.durationMs += update.added;
+        skill.minimum = ledger.Minimum(member.actor.id, key, update);
+        amount = update.total;
+    } else if (!skill.minimum || amount < *skill.minimum) skill.minimum = amount;
     if (amount > skill.maximum) {
         skill.maximum = amount;
         skill.maximumName = event.value("ability", std::string{});
@@ -109,10 +115,60 @@ void SkillTotal(Member& member, const Json& event, std::string_view category, co
         ++skill.physicalHits;
         skill.criticalHits += event.at("critical").get<bool>();
     }
+    if (update.run) return;
     if (event.value("periodic", false)) ++skill.ticks;
     else ++skill.hits;
 }
 
+}
+
+PeriodicLedger::Change PeriodicLedger::Observe(const Json& row, Id source, Id target, Id from, Id to, double amount)
+{
+    if (!row.value("periodic", false) || row.value("channel", std::string{}) != "effect" ||
+        row.contains("script_skill") || row.value("source_hint_seq", std::uint64_t{}) ||
+        row.value("native_source_conflict", false)) return {};
+    const auto effect = row.value("effect", Id{});
+    const auto instance = row.value("instance", 0u);
+    const auto generation = row.value("effect_generation", std::uint64_t{});
+    if (!effect || (!instance && !generation)) return {};
+    const auto time = row.at("t").get<Time>();
+    const auto stamp = row.value("effect_age_ms", time);
+    const auto seq = row.at("seq").get<std::uint64_t>();
+    // Absorb can have the same caster and recipient but different holders.
+    const bool heal = row.value("cause", std::string{}) == "heal";
+    auto& state = runs[{source, target, from, to, row.value("effect_holder", target), row.value("spell", Id{}),
+        effect, instance, instance ? 0 : generation, heal ? 1u : 0u}];
+    // The first value write may precede the application notification.
+    // Concentration effects can restart elapsedSeconds several times within
+    // one application. Only bridge a reset with the same witnessed generation.
+    const bool reset = stamp < state.lastAge;
+    const bool first = !state.run || (reset && !(instance && generation && generation == state.generation)) ||
+        (generation && state.generation && generation != state.generation);
+    if (first) state = {generation, seq, stamp, time};
+    if (generation) state.generation = generation;
+    const Time added = first ? 0 : reset ? time - std::min(time, state.lastTime) : stamp - state.lastAge;
+    state.span += added;
+    const Change change{state.run, state.span, added, state.total, state.total + amount, first};
+    state.total = change.total;
+    state.lastAge = stamp;
+    state.lastTime = time;
+    return change;
+}
+
+double PeriodicLedger::Minimum(Id member, const std::string& key, const Change& update)
+{
+    // Replace the previous partial total, including when several layers are tied.
+    auto& amounts = totals[member][key];
+    if (!update.first) {
+        if (auto it = amounts.find(update.previous); it != amounts.end()) {
+            auto item = amounts.extract(it);
+            item.value() = update.total;
+            amounts.insert(std::move(item));
+            return *amounts.begin();
+        }
+    }
+    amounts.insert(update.total);
+    return *amounts.begin();
 }
 
 Json Skill::DisplayText() const
@@ -154,6 +210,10 @@ Json Encounter::Report(bool detail) const
                 {"max_name_text", skill.maximumNameText}, {"hits", skill.hits}, {"ticks", skill.ticks},
                 {"physical_hits",skill.physicalHits},{"critical_hits",skill.criticalHits}});
             if (skill.minimum) skills.back()["min"] = *skill.minimum;
+            if (skill.applications) {
+                skills.back()["applications"] = skill.applications;
+                skills.back()["duration_ms"] = skill.durationMs;
+            }
         }
         const auto bound = member.BoundDamageHits();
         memberRows.push_back({{"actor", WriteActor(member.actor)}, {"damage", member.damage}, {"taken", member.taken},
@@ -265,7 +325,8 @@ Encounter Encounter::FromSummary(const Json& report)
                 row.at("max").get<double>(), row.at("hits").get<unsigned>(), row.at("ticks").get<unsigned>(),
                 row.value("physical_hits",0u), row.value("critical_hits",0u),
                 row.contains("min") && row.at("min").is_number() ?
-                    std::optional{row.at("min").get<double>()} : std::nullopt});
+                    std::optional{row.at("min").get<double>()} : std::nullopt,
+                0u, row.value("applications", 0u), row.value("duration_ms", Time{})});
         }
         result.members.emplace(member.actor.id, std::move(member));
     }
@@ -370,6 +431,7 @@ void Meter::SyncRecovery(bool hide)
     if (hide) current->lastEffectiveHeal = std::min(current->end, current->lastEffectiveHeal);
     if (confirmed) {
         recovery.clear();
+        beforeRecovery.clear();
         recoveryAnchor = current->end;
     }
 }
@@ -379,6 +441,7 @@ Member& Meter::TrackRecovery(Member& member)
     auto [it, added] = recovery.try_emplace(member.actor.id);
     auto& state = it->second;
     if (added) {
+        state.actor.id = member.actor.id;
         state.healing = member.healing;
         state.received = member.received;
         state.overheal = member.overheal;
@@ -389,6 +452,7 @@ Member& Meter::TrackRecovery(Member& member)
 
 void Meter::Finish(std::string reason)
 {
+    periodic = {};
     if (reason != "quiet") {
         opening.clear();
         openingContacts.clear();
@@ -397,7 +461,10 @@ void Meter::Finish(std::string reason)
         // and load boundaries independently invalidate these proofs.
         observedSummons.clear();
         summonOwnerHandles.clear();
+        summonTimers.clear();
     }
+    casterHandles.clear();
+    bleedout.clear();
     resourceSamples.clear();
     lethalAt.clear();
     summonEndedAt.clear();
@@ -409,6 +476,13 @@ void Meter::Finish(std::string reason)
     // A forced boundary while a recent live edge still exists is not a quiet timeout.
     const bool closeRecovery = reason == "quiet" || !engagedUntil || now > engagedUntil;
     SyncRecovery(closeRecovery);
+    if (recoveryHidden) {
+        for (const auto& [id, original] : beforeRecovery) {
+            if (original) current->layers[id] = *original;
+            else current->layers.erase(id);
+        }
+    }
+    beforeRecovery.clear();
     recovery.clear();
     recoveryHidden = false;
     recoveryAnchor = 0;
@@ -540,7 +614,7 @@ Id Meter::ReportId(Id runtime) const
 bool Meter::NeedsIdentitySample(Id runtime, Id base, Id handle) const
 {
     const auto it = identities.find(runtime);
-    return it == identities.end() || (base && it->second.base != base) ||
+    return it == identities.end() || it->second.deleted || (base && it->second.base != base) ||
         (handle && it->second.handle != handle);
 }
 
@@ -567,7 +641,11 @@ void Meter::ObserveIdentities(const Json& sample)
         // A refreshed handle or an ordinary resurrection alone is not identity evidence.
         const bool newSummon = old.summoned && old.ended && summoned && changedHandle &&
             row.value("alive", false);
-        const bool replaced = newSummon || (old.base && base && old.base != base &&
+        // Form deletion is stronger evidence than a death or a changed handle.
+        // Ignore an unloaded observation until the replacement is actually visible.
+        const bool recreated = old.deleted && !row.value("identity_only", false) &&
+            row.value("alive", false) && handle && (!old.handle || changedHandle);
+        const bool replaced = recreated || newSummon || (old.base && base && old.base != base &&
             (!old.handle || !handle || changedHandle));
         const bool collision = fresh && id > nextAlias && id != 0xFFFFFFFFu;
         if (replaced || collision) {
@@ -577,12 +655,14 @@ void Meter::ObserveIdentities(const Json& sample)
             if (nextAlias < 0xFF000000u) { ++diagnostics["identity_exhausted"]; continue; }
             aliases[id] = nextAlias--;
             if (replaced) {
+                bleedout.erase(prior);
                 roster.erase(prior);
                 engaged.erase(prior);
                 enemyLastSeen.erase(prior);
                 resourceSamples.erase(prior);
                 observedSummons.erase(prior);
                 summonOwnerHandles.erase(prior);
+                summonTimers.erase(prior);
                 summonEndedAt.erase(prior);
                 summonContactAt.erase(prior);
                 lethalAt.erase(prior);
@@ -593,7 +673,7 @@ void Meter::ObserveIdentities(const Json& sample)
         if (base) old.base = base;
         // A partial observation must not consume the handle transition before
         // we can verify that a new live summon occupies the same runtime ID.
-        if (handle && !(old.handle && old.summoned && (row.value("identity_only", false) ||
+        if (handle && !old.deleted && !(old.handle && old.summoned && (row.value("identity_only", false) ||
             (row.contains("alive") && !row.at("alive").get<bool>()))))
             old.handle = handle;
         old.summoned |= summoned;
@@ -638,6 +718,7 @@ void Meter::Sample(const Json& record)
         // ObserveIdentities has already separated reused dynamic IDs. A missing
         // scene says nothing about the last known stats or the actor's death.
         const bool identityOnly = value.value("identity_only", false);
+        if (!identityOnly && value.value("bleedout", false)) bleedout[actor.id] = now;
         if (identityOnly) {
             if (const auto old = actors.find(actor.id); old != actors.end()) {
                 if (!old->second.name.empty()) actor.name = old->second.name;
@@ -673,6 +754,15 @@ void Meter::Sample(const Json& record)
             summonOwnerHandles[actor.id] = handle;
         else if (!summonOwnerHandles.empty())
             summonOwnerHandles.erase(actor.id);
+        if (summoned && handle && (actor.owner || conflict)) RememberCaster(handle, actor.id, actor.owner);
+        if (summoned || observedSummons.contains(actor.id)) {
+            if (handle && actor.owner && !conflict && (caster == actor.owner || ended == actor.owner) &&
+                value.contains("summon_remaining_ms"))
+                summonTimers[actor.id] = {actor.owner, handle, now, value.at("summon_remaining_ms").get<Time>()};
+            else if (auto it = summonTimers.find(actor.id); it != summonTimers.end() &&
+                (conflict || caster || handle != it->second.handle || actor.owner != it->second.owner))
+                summonTimers.erase(it);
+        }
         actors.insert_or_assign(actor.id, actor);
         if (summoned) observedSummons.insert(actor.id);
         if (caster || conflict) summonEndedAt.erase(actor.id);
@@ -789,7 +879,24 @@ void Meter::IngestSettlement(const Json& row)
         const bool ended = recent(summonEndedAt, target);
         const bool ownerDown = owner && recent(lethalAt, owner);
         const bool contact = recent(summonContactAt, target);
-        const auto evidence = contact ? "summon_zero_contact" : ended ? "summon_effect_dispelled" :
+        // One roster interval plus scheduling slack. A timer is supporting
+        // evidence only: time scaling and forced dispels can look identical.
+        bool nearExpiry = false;
+        if (auto it = summonTimers.find(target); it != summonTimers.end()) {
+            const auto timer = it->second;
+            summonTimers.erase(it);
+            if (owner && owner == timer.owner && now >= timer.sampled && now - timer.sampled <= 750) {
+                const auto age = now - timer.sampled;
+                measured["summon_remaining_ms"] = timer.remaining;
+                measured["summon_sample_age_ms"] = age;
+                nearExpiry = timer.remaining <= age + 100 && age <= timer.remaining + 150;
+            }
+        }
+        if (ended) measured["summon_dispel_flag"] = true;
+        if (ownerDown) measured["summon_owner_down"] = true;
+        if (nearExpiry) measured["summon_near_expiry"] = true;
+        const auto evidence = contact ? "summon_zero_contact" :
+            nearExpiry && !ownerDown ? "summon_near_expiry" : ended ? "summon_effect_dispelled" :
             ownerDown ? "summon_owner_down" : "summon_zero_unconfirmed";
         measured["summon_zero_evidence"] = evidence;
         ++diagnostics[evidence];
@@ -853,6 +960,20 @@ void Meter::Settle(const Json& record)
         Credit(record.value("health_write_source", 0u)) || Credit(record.value("other_health_write_source", 0u)) ||
         Credit(record.value("instance_source", 0u)));
     if (!src && !dst && !unknownOnEnemy && !disputedParty) {
+        // A perk can run as a hostile target's own effect. Retain the actual
+        // health write for reconciliation, without attributing it to the party,
+        // extending the fight, or duplicating summon resets and capacity changes.
+        if (current && !healthOnly && av == "health" && delta != 0 && source &&
+            current->enemies.contains(target) && record.contains("before") && record.contains("after")) {
+            ++diagnostics["enemy_external_health"];
+            if (current->events.size() < detailLimit) {
+                auto evidence = record;
+                evidence["type"] = "observation";
+                evidence["kind"] = "enemy_external_health";
+                current->events.push_back(std::move(evidence));
+            } else if (detailLimit) ++diagnostics["detail_limit"];
+            return;
+        }
         if (current && record.contains("summon_zero_evidence")) {
             ++current->zeroOutside;
             if (current->excludedZeros.size() < 8)
@@ -898,7 +1019,7 @@ void Meter::Account(const Json& record, Id src, Id dst)
             if (auto it = actors.find(id); it != actors.end()) current->otherActors.emplace(id,it->second);
         }
     }
-    if (reason == "unknown" || (!source && reason != "regen" && reason != "summon_zero" &&
+    if (reason == "unknown" || (!source && reason != "regen" && reason != "bleedout" && reason != "summon_zero" &&
         record.value("source_evidence", std::string{}) != "verified_module_write")) ++diagnostics["unattributed"];
     auto* from = src ? &EnsureMember(roster.at(src)) : nullptr;
     auto* to = dst ? &EnsureMember(roster.at(dst)) : nullptr;
@@ -917,8 +1038,11 @@ void Meter::Account(const Json& record, Id src, Id dst)
     const bool belowZeroWrite = av == "health" && delta == 0 && excess > 0 &&
         record.value("measured_delta", delta) < 0 && record.value("before", 1.0) <= 0 && record.value("after", 1.0) <= 0;
     // Only damage and healing drill-downs filter by skill. Resource rows use the writer and cause.
-    const auto skillKey = av == "health" && ((!healthOnly && delta < 0) || reason == "heal")
+    auto skillKey = av == "health" && ((!healthOnly && delta < 0) || reason == "heal")
         ? SkillKey(record) : std::string{};
+    const auto update = !skillKey.empty() && (from || to) ?
+        periodic.Observe(record, source, target, src, dst, amount) : PeriodicLedger::Change{};
+    if (update.run) skillKey += "/periodic";
     if (delta < 0 && av == "health" && !healthOnly) {
         if (conflict) current->disputedDamage += amount;
         else if (unknownOnEnemy) current->unknownEnemyDamage[target] += amount;
@@ -937,13 +1061,13 @@ void Meter::Account(const Json& record, Id src, Id dst)
             from->damage += amount;
             from->overkill += excess;
             if (to) from->friendly += amount;
-            SkillTotal(*from, record, "damage", skillKey, amount);
+            SkillTotal(*from, record, "damage", skillKey, amount, periodic, update);
         }
         if (to) {
             to->takenBySource[source] += amount;
             to->taken += amount;
             if (!source || reason == "unknown") to->unknownLoss += amount;
-            SkillTotal(*to, record, "taken", skillKey, amount);
+            SkillTotal(*to, record, "taken", skillKey, amount, periodic, update);
         }
     } else if (!healthOnly && av == "health" && record.value("measured_delta", delta) < 0) {
         if (from && !selfDamage && !belowZeroWrite) from->overkill += excess;
@@ -959,7 +1083,7 @@ void Meter::Account(const Json& record, Id src, Id dst)
             from->healingByTarget[target] += amount;
             from->healing += amount;
             from->overheal += excess;
-            SkillTotal(*from, record, "healing", skillKey, amount);
+            SkillTotal(*from, record, "healing", skillKey, amount, periodic, update);
         }
         if (to) {
             if (pending) {
@@ -970,7 +1094,7 @@ void Meter::Account(const Json& record, Id src, Id dst)
             }
             to->receivedBySource[source] += amount;
             to->received += amount;
-            SkillTotal(*to, record, "received", skillKey, amount);
+            SkillTotal(*to, record, "received", skillKey, amount, periodic, update);
         }
     } else {
         if (from && hostile && delta < 0 && av != "health" && reason == "drain") {
@@ -1036,6 +1160,13 @@ void Meter::Account(const Json& record, Id src, Id dst)
         if (selfDamage) saved["self_damage"] = true;
         saved["unattributed_enemy"] = !healthOnly && unknownOnEnemy && av == "health" && delta < 0;
         if (!skillKey.empty()) saved["skill_key"] = skillKey;
+        if (update.run) {
+            auto [it, created] = current->layers.try_emplace(update.run);
+            if (pending) beforeRecovery.try_emplace(update.run, created ? std::nullopt : std::optional{it->second});
+            it->second = {update.total, update.span};
+            saved["effect_run"] = update.run;
+            saved["effect_span_ms"] = update.span;
+        }
         if (record.contains("summon_zero_evidence")) ++current->zeroDetailed;
         current->events.push_back(std::move(saved));
     } else if (detailLimit) ++diagnostics["detail_limit"];
@@ -1158,15 +1289,60 @@ void Meter::NoteCaptureStatus(unsigned installed, unsigned expected, bool health
     if (installed < expected) diagnostics["capture_seats_skipped"] += expected - installed;
 }
 
-void Meter::Ingest(const Json& input)
+void Meter::RememberCaster(Id handle, Id id, Id owner)
+{
+    if (!handle || handle == 0xFFFFFFFFu || !id) return;
+    const auto witness = std::pair{id, owner};
+    auto [it, added] = casterHandles.try_emplace(handle, witness);
+    if (!added && it->second != witness) it->second = {};
+}
+
+void Meter::ResolveCaster(Json& row)
+{
+    if (!current || row.value("source", 0u) || row.value("engine_source", 0u) ||
+        row.value("native_source_conflict", false) || row.value("health_write_source", 0u) ||
+        row.value("instance_source", 0u) || row.contains("instance_apply_seq") ||
+        row.value("other_health_write_source", 0u) || !row.value("effect", 0u) ||
+        row.at("av") != "health" || row.at("delta").get<double>() >= 0 ||
+        !current->enemies.contains(ReportId(row.at("target").get<Id>()))) return;
+    const auto it = casterHandles.find(row.at("caster_handle").get<Id>());
+    if (it == casterHandles.end()) return;
+    const auto [key, owner] = it->second;
+    const auto actor = actors.find(key);
+    if (!key || !owner || actor == actors.end() || actor->second.owner != owner ||
+        !observedSummons.contains(key) || !Credit(key)) return;
+    const auto raw = actor->second.RuntimeId();
+    if (ReportId(raw) != key || !identities.contains(raw) ||
+        identities.at(raw).handle != it->first) return;
+    row["source"] = raw;
+    row["source_evidence"] = "summon_caster_handle";
+    row["cause"] = "damage";
+    ++diagnostics["summon_caster_handle"];
+}
+
+void Meter::Ingest(Json input)
 {
     const auto& kind = input.at("type").get_ref<const std::string&>();
-    const auto at = input.value("t", now);
-    if (at < now) {
+    // Source correlation and archive scheduling keep wall time. Only the meter
+    // timeline freezes, including the quiet timeout, timeline buckets and rates.
+    const auto wall = input.value("t", lastWall);
+    if (wall < lastWall) {
         ++diagnostics["clock_regression"];
         return;
     }
-    now = at;
+    if (paused) excludedTime += wall - lastWall;
+    lastWall = wall;
+    now = wall - excludedTime;
+    if (kind == "boundary") paused = false;
+    if (kind == "clock" && input.contains("paused")) {
+        const bool next = input.at("paused").get<bool>();
+        if (next != paused) ++diagnostics[next ? "pause_begin" : "pause_end"];
+        paused = next;
+    }
+    if (excludedTime && input.contains("t")) {
+        if (input.contains("seq")) input["wall_ms"] = wall;
+        input["t"] = now;
+    }
     while (!opening.empty() && now - opening.front().record.at("t").get<Time>() > 1000) {
         ++diagnostics[opening.front().party ? "outside_encounter" : "outside_party"];
         opening.pop_front();
@@ -1180,7 +1356,39 @@ void Meter::Ingest(const Json& input)
         current->splitEvidence = {{"gap_ms", now - lastHostile}, {"timeout_ms", quietTimeout}};
         Finish("quiet");
     }
+    if (kind == "form_deleted") {
+        const auto id = input.at("target").get<Id>();
+        summonTimers.erase(ReportId(id));
+        if (auto it = identities.find(id); it != identities.end()) {
+            it->second.deleted = true;
+            ++diagnostics["dynamic_ref_deleted"];
+        }
+        return;
+    }
     if (kind == "sample") ObserveIdentities(input);
+    if (kind == "settlement" && input.value("seq", 0ull) > lastSequence) {
+        if (input.contains("caster_handle")) ResolveCaster(input);
+        // A sampled downed state alone cannot distinguish a scripted heal.
+        // Only label a direct observed life-state transition on the same write.
+        if (input.at("av") == "health" && input.at("delta").get<double>() > 0 &&
+            !input.value("source", 0u) && !input.value("engine_source", 0u) &&
+            !input.value("effect", 0u) && !input.value("spell", 0u) &&
+            input.value("cause", std::string{}) == "unknown" && !input.contains("resource_write_module") &&
+            !input.value("native_source_conflict", false)) {
+            const auto target = ReportId(input.at("target").get<Id>());
+            const auto recent = bleedout.find(target);
+            if (input.value("bleedout_before", false) && !input.value("bleedout_after", true) &&
+                input.value("channel", std::string{}) == "actor_value" && !input.value("nested_damage",false)) {
+                input["cause"] = "bleedout";
+                input["source_evidence"] = "bleedout_exit";
+                ++diagnostics["bleedout_exit"];
+                bleedout.erase(target);
+            } else if (recent != bleedout.end() && now - recent->second <= 750) {
+                input["recent_bleedout"] = true;
+                ++diagnostics["bleedout_unconfirmed"];
+            }
+        }
+    }
     Json mapped;
     const auto& record = ResolveActors(input, mapped);
     if (kind == "sample") {
@@ -1261,6 +1469,10 @@ void Meter::Ingest(const Json& input)
     } else if (kind == "hint" && record.value("kind", std::string{}) == "script_resource" && record.contains("match_status")) {
         const auto status = record.at("match_status").get<std::string>();
         ++diagnostics["script_resource_" + status];
+    } else if (kind == "hint" && record.value("missing_contact", false) && current &&
+               (Credit(record.value("source", 0u)) || Credit(record.value("target", 0u)))) {
+        ++diagnostics["unmatched_weapon_hint"];
+        if (current->events.size() < detailLimit) current->events.push_back(record);
     } else if (kind == "header") {
         if (record.at("schema") != 1) throw std::invalid_argument(Locales().Get("error.session.schema"));
     } else if (kind == "clock") {

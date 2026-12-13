@@ -62,6 +62,13 @@ public:
             row["application_carrier_form"] = owner->hint.carrier;
         }
     }
+    void Forget(Id actor)
+    {
+        std::erase_if(applications, [actor](const Application& a) {
+            return a.hint.source == actor || a.hint.target == actor;
+        });
+        std::erase_if(writes, [actor](const Write& w) { return w.target == actor; });
+    }
     void Prune(Time oldest)
     {
         while (!writes.empty() && oldest > writes.front().time && oldest-writes.front().time > 200) writes.pop_front();

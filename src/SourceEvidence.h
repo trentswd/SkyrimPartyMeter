@@ -151,6 +151,26 @@ public:
         applications.clear();
         attacks.clear();
         instances.clear();
+        slots.clear();
+    }
+
+    // Some active effects have no engine ID. Compare object identity only on
+    // the drain thread. Never dereference it or persist an address in a report.
+    std::uint64_t EffectGeneration(std::uintptr_t slot, float age, std::uint64_t sequence)
+    {
+        if (slots.size() >= 8192 && !slots.contains(slot)) slots.clear();
+        auto& [previous, first] = slots[slot];
+        if (!first || age < previous) first = sequence;
+        previous = age;
+        return first;
+    }
+
+    void Forget(Id actor)
+    {
+        const auto linked = [actor](const SourceHint& h) { return h.source == actor || h.target == actor; };
+        std::erase_if(applications, linked);
+        std::erase_if(attacks, linked);
+        std::erase_if(instances, [&](const auto& item) { return linked(item.second.first); });
     }
 
     void InstanceEvent(Id target, std::uint16_t id, bool applied, SourceHint owner)
@@ -162,6 +182,9 @@ public:
             if (!first) {
                 ++it->second.second;
                 it->second.first.source = 0;
+                // An overlapping ID cannot establish continuity across an
+                // elapsedSeconds reset, even if both effects share a caster.
+                it->second.first.sequence = 0;
             }
         } else if (auto it = instances.find(key); it != instances.end() && !--it->second.second) {
             instances.erase(it);
@@ -226,6 +249,7 @@ public:
     }
 
 private:
+    std::map<std::uintptr_t, std::pair<float, std::uint64_t>> slots;
     std::map<std::pair<Id, std::uint16_t>, std::pair<SourceHint, unsigned>> instances;
     std::deque<SourceHint> applications, attacks;
 };

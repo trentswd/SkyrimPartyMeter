@@ -91,6 +91,8 @@ std::vector<const Json*> CompactRegeneration(const std::vector<Json>& events, st
         // A checkpoint may already be on disk when the quiet timeout confirms
         // this edge. Later combat can move the edge forward, never backward.
         if (!last || (last->at("t").get<Time>() <= end) != (time <= end) ||
+            event.value("wall_ms", time) - time !=
+                last->value("wall_ms", last->at("t").get<Time>()) - last->at("t").get<Time>() ||
             last->at("t").get<Time>() / 1000 != time / 1000 ||
             last->at("after") != event.at("before") || last->value("maximum", 0.0) != event.value("maximum", 0.0)) {
             run = {ordered.size(), nullptr};
@@ -195,6 +197,16 @@ void BattleArchive::Save(std::string_view session, std::int64_t updated, const J
     const auto eventRows = DetailText(detail.events, detail.reconciliation, summary.at("end_ms").get<Time>());
     const auto meleeRows = DetailText(detail.melee, {});
     const auto raw = compress(eventRows.text);
+    // Part zero is reserved for the completed encounter's compact layer index.
+    // Keep it with the details, never with the longer-lived summaries.
+    Chunk layers;
+    if (!detail.layers.empty()) {
+        Json entries = Json::array();
+        for (const auto& [run, total] : detail.layers)
+            entries.push_back({run, total.amount, total.span});
+        const auto data = "\n" + Json{{"effect_totals", std::move(entries)}}.dump() + "\n";
+        if (data.size() <= maxDetailBytes) layers = compress(data);
+    }
     const auto melee = compress(meleeRows.text);
     std::vector<Json> externalRows;
     for (const auto& row : detail.events) {
@@ -237,6 +249,7 @@ void BattleArchive::Save(std::string_view session, std::int64_t updated, const J
     };
     const auto index = static_cast<sqlite3_int64>(part);
     save(raw, index, eventRows.rows);
+    save(layers, 0, 0);
     save(melee, -index, meleeRows.rows);
     if (!external.encoded.empty()) {
         auto insert = Prepare(db.get(), "INSERT OR IGNORE INTO resource_chunks(session,fight,part,rows,detail,raw_size) VALUES(?,?,?,?,?,?)");
@@ -340,7 +353,7 @@ std::optional<ArchivedDetail> BattleArchive::Detail(std::string_view session, un
     if (windowed) {
         // Read only metadata here. Keep every old peak/tick pair in the same window.
         std::map<sqlite3_int64, std::size_t> counts;
-        auto parts = Prepare(db.get(), "SELECT part,rows FROM fight_chunks WHERE session=?1 AND fight=?2 AND part>=0");
+        auto parts = Prepare(db.get(), "SELECT part,rows FROM fight_chunks WHERE session=?1 AND fight=?2 AND part>=0 AND (part<>0 OR rows<>0)");
         bindFight(parts.get());
         int status;
         while ((status = sqlite3_step(parts.get())) == SQLITE_ROW) {
@@ -366,8 +379,9 @@ std::optional<ArchivedDetail> BattleArchive::Detail(std::string_view session, un
     std::string query = "SELECT detail,raw_size,0 AS part,0 AS lane FROM fights WHERE session=?1 AND fight=?2 AND detail IS NOT NULL";
     if (page && *page) query += " AND 0";
     if (hasChunks) {
-        query += " UNION ALL SELECT detail,raw_size,part,0 FROM fight_chunks WHERE session=?1 AND fight=?2";
-        if (windowed) query += " AND (part BETWEEN ?3 AND ?4 OR part BETWEEN ?5 AND ?6)";
+        query += " UNION ALL SELECT detail,raw_size,part,CASE WHEN part=0 AND rows=0 THEN 2 ELSE 0 END FROM fight_chunks WHERE session=?1 AND fight=?2";
+        if (windowed) query += " AND (part BETWEEN ?3 AND ?4 OR part BETWEEN ?5 AND ?6 OR (part=0 AND rows=0))";
+        else query += " AND (part<>0 OR rows<>0)";
     }
     if (hasExternalWrites && !page) query += " UNION ALL SELECT detail,raw_size,part,1 FROM resource_chunks WHERE session=?1 AND fight=?2";
     query += " ORDER BY lane,part";
@@ -390,6 +404,12 @@ std::optional<ArchivedDetail> BattleArchive::Detail(std::string_view session, un
         const auto compressed = sqlite3_column_bytes(stmt.get(), 0);
         if (!data || uncompress(reinterpret_cast<Bytef*>(text.data()), &length, data, compressed) != Z_OK || length != text.size()) {
             throw std::runtime_error("Damaged archive details");
+        }
+        if (sqlite3_column_int(stmt.get(), 3) == 2) {
+            const auto index = Json::parse(text);
+            for (const auto& item : index.at("effect_totals"))
+                result.layers.emplace(item.at(0).get<std::uint64_t>(), LayerTotal{item.at(1).get<double>(), item.at(2).get<Time>()});
+            continue;
         }
         separateTicks |= sqlite3_column_int64(stmt.get(), 2) >= repeatPartBase;
         auto* rows = sqlite3_column_int(stmt.get(), 3) ? &result.externalWrites :

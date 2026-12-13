@@ -78,6 +78,16 @@ public:
 
     void Resolve(Json& row)
     {
+        // TESHitEvent can survive a missing native contact. Keep this evidence
+        // without fabricating a physical hit, critical roll or damage amount.
+        if (row.at("type") == "hint" && row.value("kind", std::string{}) == "weapon_hit") {
+            const auto event = std::ranges::find(hints, row.at("seq").get<std::uint64_t>(), &Witness::seq);
+            if (event != hints.end() && !event->native && event->weapon &&
+                std::ranges::none_of(hints, [&](const Witness& hit) {
+                    return hit.native && Same(hit, *event) && (!hit.weapon || hit.weapon == event->weapon);
+                })) row["missing_contact"] = true;
+            return;
+        }
         if (row.at("type") != "settlement") return;
         if (row.erase("weapon_candidate")) {
             const auto it = std::ranges::find(writes, row.at("seq").get<std::uint64_t>(), &Witness::seq);
@@ -128,6 +138,14 @@ public:
                 }
             }
         }
+    }
+
+    void Forget(Id actor)
+    {
+        const auto linked = [actor](const Witness& w) { return w.source == actor || w.target == actor; };
+        std::erase_if(hints, linked);
+        std::erase_if(writes, linked);
+        chains.Forget(actor);
     }
 
     void Prune(Time oldest)

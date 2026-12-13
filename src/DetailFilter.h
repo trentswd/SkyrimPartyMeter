@@ -7,6 +7,12 @@
 
 namespace party {
 struct EventIndex {
+    struct Layer {
+        double amount{};
+        Time first{}, last{};
+        std::size_t lastRow{};
+    };
+    std::map<std::uint64_t, Layer> layers;
     std::optional<Time> cutoff;
     std::size_t size{};
     std::array<std::uint64_t, 2> edges{};
@@ -15,7 +21,7 @@ struct EventIndex {
 };
 
 template<class Match>
-void RefreshEventIndex(EventIndex& index, const Encounter& fight, Match match, bool healing = false)
+void RefreshEventIndex(EventIndex& index, const Encounter& fight, Match match, bool healing = false, bool groupLayers = false)
 {
     if (fight.events.empty()) {
         index = {};
@@ -35,6 +41,7 @@ void RefreshEventIndex(EventIndex& index, const Encounter& fight, Match match, b
     const auto start = appended ? index.size : 0;
     if (!appended) {
         index.rows.clear();
+        index.layers.clear();
         index.total = 0;
     }
     index.size = fight.events.size();
@@ -43,8 +50,27 @@ void RefreshEventIndex(EventIndex& index, const Encounter& fight, Match match, b
         const auto& record = fight.events[i];
         if (cutoff && record.value("t", Time{}) > *cutoff) continue;
         if (!match(record)) continue;
+        const auto amount = std::abs(record.value("delta", 0.0));
+        if (const auto id = groupLayers ? record.value("effect_run", std::uint64_t{}) : 0) {
+            // Completed histories show the whole application on its first page only.
+            // Raw inspection remains local to the selected checkpoint window.
+            if (auto full = fight.layers.find(id); full != fight.layers.end() && !fight.reason.empty()) {
+                if (id != record.value("seq", std::uint64_t{})) continue;
+                index.layers.emplace(id, EventIndex::Layer{full->second.amount, 0, full->second.span, i});
+                index.total += full->second.amount;
+                index.rows.push_back(i);
+                continue;
+            }
+            index.total += amount;
+            const auto elapsed = record.value("effect_span_ms", Time{});
+            auto [it, added] = index.layers.try_emplace(id, EventIndex::Layer{0, elapsed, elapsed, i});
+            auto& layer = it->second;
+            layer.amount += amount;
+            layer.last = elapsed;
+            layer.lastRow = i;
+            if (!added) continue;
+        } else index.total += amount;
         index.rows.push_back(i);
-        index.total += std::abs(record.value("delta", 0.0));
     }
 }
 

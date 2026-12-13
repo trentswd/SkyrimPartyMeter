@@ -3,6 +3,7 @@
 #include "CaptureChain.h"
 #include "DetailFilter.h"
 #include "HudInput.h"
+#include "HudIdle.h"
 #include "HudRankLayout.h"
 #include "HudSnapshot.h"
 #include "JournalHistory.h"
@@ -155,7 +156,23 @@ constexpr std::array peaks{"hud.column.damage.max", "hud.column.taken.max", "hud
 constexpr Vec2 defaultPosition{26, 140}, defaultSize{564, 324};
 constexpr float minScale = 0.75F, maxScale = 2.0F;
 
+struct CompactLayout {
+    Vec2 position{-1,-1};
+    float width{};
+};
+constexpr CompactLayout smallDefault{{-1,-1},306}, microDefault{{-1,-1},238};
+constexpr std::array idleLabels{"menu.idle.always","menu.idle.small","menu.idle.micro","menu.idle.hide"};
+constexpr std::array shapeLabels{"hud.shape.full","hud.shape.small","hud.shape.micro"};
+constexpr Id playerRef = 0x14;
+HudIdle idleHud;
+HudMotion hudMotion;
+bool resizingCompact{};
+float resizeOffset{};
 struct Preferences {
+    CompactLayout small{smallDefault}, micro{microDefault};
+    HudDisplay display;
+    Id pin{};
+    std::string pinName;
     Vec2 position{defaultPosition}, size{defaultSize};
     bool shown{true};
     unsigned key{7}, modifier{}, defaultMode{};
@@ -176,7 +193,13 @@ std::size_t hudFirstRow{};
 bool resetScroll{true};
 float resolutionScale{1.F};
 Vec2 clientSize{};
-float HudScale() { return resolutionScale * preferences.scale; }
+float motionScale = 1.F, drawAlpha = 1.F;
+float HudScale() { return resolutionScale * preferences.scale * motionScale; }
+unsigned Faded(unsigned color)
+{
+    if (drawAlpha >= 1) return color;
+    return (color & 0xffffffu) | (static_cast<unsigned>((color >> 24) * drawAlpha + .5F) << 24);
+}
 
 void SetClientSize(Vec2 size)
 {
@@ -297,7 +320,7 @@ std::string Percent(double numerator, double denominator)
 
 std::string SkillCount(const Skill& skill)
 {
-    return Locales().Format(skill.OnlyTicks() ? "detail.tick_count" : "detail.event_count",
+    return Locales().Format(skill.applications ? "detail.applications" : skill.OnlyTicks() ? "detail.tick_count" : "detail.event_count",
         {std::to_string(skill.Count())});
 }
 
@@ -424,7 +447,13 @@ void SavePreferences()
     staged += ".tmp";
     std::ofstream file(staged, std::ios::binary);
     file << Json{{"shown", preferences.shown}, {"hotkey", preferences.key}, {"modifier", preferences.modifier}, {"default_mode", preferences.defaultMode},
-        {"layout_revision", 2}, {"opacity", preferences.alpha}, {"scale", preferences.scale},
+        {"layout_revision", 4}, {"combat_mode", static_cast<unsigned>(preferences.display.combat)},
+        {"report_mode", static_cast<unsigned>(preferences.display.report)},
+        {"idle_mode", static_cast<unsigned>(preferences.display.idle)},
+        {"report_seconds", preferences.display.reportSeconds}, {"peek_seconds", preferences.display.peekSeconds},
+        {"micro_actor", preferences.pin}, {"micro_name", preferences.pinName},
+        {"small_position", {preferences.small.position.x,preferences.small.position.y}}, {"small_width",preferences.small.width},
+        {"micro_position", {preferences.micro.position.x,preferences.micro.position.y}}, {"micro_width",preferences.micro.width}, {"opacity", preferences.alpha}, {"scale", preferences.scale},
         {"position", {preferences.position.x, preferences.position.y}},
         {"size", {preferences.size.x, preferences.size.y}}, {"archive_summaries", preferences.archive.summaries},
         {"archive_detailed", preferences.archive.detailed}}.dump(2) << '\n';
@@ -480,8 +509,8 @@ unsigned Tint(unsigned color, unsigned alpha) { return (color & 0xffffffu) | (al
 void Wash(DrawList* list, Vec2 a, Vec2 b, unsigned from, unsigned to)
 {
     if (b.x <= a.x || b.y <= a.y) return;
-    if (ui.gradient) ui.gradient(list, a, b, from, to, to, from);
-    else ui.rectangle(list, a, b, from, 0, 0);
+    if (ui.gradient) ui.gradient(list, a, b, Faded(from), Faded(to), Faded(to), Faded(from));
+    else ui.rectangle(list, a, b, Faded(from), 0, 0);
 }
 
 // A raised fist drawn on a 22-unit grid. Finger gaps stay transparent even on
@@ -491,7 +520,7 @@ void Fist(DrawList* list, Vec2 center, float radius, unsigned color)
     const auto unit = radius / 11;
     const auto block = [&](float x, float y, float right, float bottom, float round = 0.F) {
         ui.rectangle(list, {center.x+(x-11)*unit, center.y+(y-11)*unit},
-            {center.x+(right-11)*unit, center.y+(bottom-11)*unit}, color, round*unit, 0);
+            {center.x+(right-11)*unit, center.y+(bottom-11)*unit}, Faded(color), round*unit, 0);
     };
     block(3, 2, 6.5F, 8, 1);
     block(7.5F, 0, 11, 8, 1);
@@ -512,12 +541,12 @@ void Fist(DrawList* list, Vec2 center, float radius, unsigned color)
 
 void Band(DrawList* list, Vec2 a, Vec2 b, float fraction, unsigned hue, bool hovered, float scale)
 {
-    ui.rectangle(list, a, b, hovered ? hoverFill : rowFill, 0, 0);
+    ui.rectangle(list, a, b, Faded(hovered ? hoverFill : rowFill), 0, 0);
     if (fraction <= 0) return;
     const auto edge = std::lerp(a.x, b.x, std::min(1.F, fraction));
     Wash(list, a, {edge, b.y}, Tint(hue, 79), Tint(hue, 36));
-    ui.rectangle(list, a, {std::min(a.x + 3*scale, edge), b.y}, hue, 0, 0);
-    ui.rectangle(list, {a.x, b.y-scale}, {edge,b.y}, Tint(hue, 105), 0, 0);
+    ui.rectangle(list, a, {std::min(a.x + 3*scale, edge), b.y}, Faded(hue), 0, 0);
+    ui.rectangle(list, {a.x, b.y-scale}, {edge,b.y}, Faded(Tint(hue, 105)), 0, 0);
 }
 
 float Room()
@@ -912,11 +941,13 @@ void MemberBreakdown(const Encounter& fight, const Member& member, unsigned mode
     for (const auto& entry : member.skills) if (entry.first.starts_with(prefixes[mode])) skills.push_back(&entry);
     std::ranges::stable_sort(skills, std::greater{}, [](const SkillEntry* entry) { return entry->second.total; });
     const bool damage = mode < 2;
-    if (!skills.empty() && ui.table("##member-skills", damage ? 8 : 7, rowBackground | stretchProportional, {}, 0)) {
+    const bool timed = std::ranges::any_of(skills, [](const auto* entry) { return entry->second.applications != 0; });
+    if (!skills.empty() && ui.table("##member-skills", (damage ? 8 : 7) + timed, rowBackground | stretchProportional, {}, 0)) {
         ui.columnSetup(T("menu.breakdown.skills"), widthStretch, 2.6F, 0);
         for (auto key : {"menu.breakdown.total", "menu.breakdown.share", "menu.breakdown.count",
                  "menu.breakdown.average", "menu.breakdown.minimum", "menu.breakdown.maximum"})
             ui.columnSetup(T(key), widthStretch, 1.0F, 0);
+        if (timed) ui.columnSetup(T("detail.layer_time"), widthStretch, 1.3F, 0);
         if (damage) ui.columnSetup(T("menu.breakdown.crit"), widthStretch, 1.1F, 0);
         ui.tableHeaders();
         for (const auto* entry : skills) {
@@ -944,6 +975,14 @@ void MemberBreakdown(const Encounter& fight, const Member& member, unsigned mode
             if (ui.hovered(0) && ui.beginTooltip()) {
                 Text(MaximumName(skill));
                 ui.endTooltip();
+            }
+            if (timed) {
+                ui.nextColumn();
+                Text(skill.applications && skill.durationMs ? Locales().Format("detail.span", {Number(skill.durationMs / 1000.0)}) : T("detail.no_data"));
+                if (skill.applications && ui.hovered(0) && ui.beginTooltip()) {
+                    Text(T("detail.layer_hint"));
+                    ui.endTooltip();
+                }
             }
             if (damage) {
                 ui.nextColumn();
@@ -983,7 +1022,7 @@ void MemberBreakdown(const Encounter& fight, const Member& member, unsigned mode
     auto& index = state.filtered;
     RefreshEventIndex(index, fight, [&](const Json& record) {
         return MatchesDetail(record, member.actor.id, mode, state.actor, key, legacyName);
-    }, mode >= 2);
+    }, mode >= 2, true);
     if (index.rows.empty()) {
         Text(T(detailAvailable && sessions.DetailPages() > 1 ?
             "menu.archive.segment_empty" : "menu.breakdown.no_matches"));
@@ -998,11 +1037,17 @@ void MemberBreakdown(const Encounter& fight, const Member& member, unsigned mode
     for (auto i = first; i < last; ++i) {
         const auto& row = fight.events[index.rows[i]];
         const auto name = Locales().Resolve(row.value("skill_text", Json{}), row.value("skill", std::string{}));
-        const auto title = Locales().Format("menu.breakdown.event", {seconds(row), name, nameOf(SettlementSource(row)),
-            nameOf(row.value("target", 0u)), Number(std::abs(row.value("delta", 0.0)))});
+        const auto layer = index.layers.find(row.value("effect_run", std::uint64_t{}));
+        const auto* run = layer == index.layers.end() ? nullptr : &layer->second;
+        auto title = Locales().Format("menu.breakdown.event", {seconds(row), name, nameOf(SettlementSource(row)),
+            nameOf(row.value("target", 0u)), Number(run ? run->amount : std::abs(row.value("delta", 0.0)))});
+        if (run && run->last > run->first)
+            title += " · " + Locales().Format("detail.span", {Number((run->last - run->first) / 1000.0)});
         if (ui.tree((title + "###settlement" + std::to_string(row.value("seq", std::uint64_t{}))).c_str())) {
             ui.pushWrap(0);
             Text(row.dump(-1, ' ', false, Json::error_handler_t::replace));
+            if (run && run->lastRow != index.rows[i])
+                Text(fight.events[run->lastRow].dump(-1, ' ', false, Json::error_handler_t::replace));
             ui.popWrap();
             ui.treePop();
         }
@@ -1368,12 +1413,12 @@ bool MeterSwitch(bool value)
     return clicked;
 }
 
-bool MeterSlider(std::string_view key, float& value, float low, float high)
+bool MeterSlider(std::string_view key, float& value, float low, float high, bool seconds = false)
 {
     const auto id = Field(key);
     const float em = ui.fontSize();
     if (!ui.itemWidth || Room() < 10*em || !ui.editing || !ui.widgetId || ui.editing(ui.widgetId(id.c_str())))
-        return ui.slider(id.c_str(), &value, low, high, "%.0f%%", 0);
+        return ui.slider(id.c_str(), &value, low, high, seconds ? "%.0f" : "%.0f%%", 0);
     const auto width = std::min(Room(), em*28);
     const auto rail = width - em*4;
     Vec2 p;
@@ -1387,20 +1432,73 @@ bool MeterSlider(std::string_view key, float& value, float low, float high)
     // Keep the framework's slider hit testing, keyboard input and Ctrl-click editing.
     for (int color : {0,7,8,9,19,20}) ui.styleColor(color, 0);
     ui.itemWidth(rail);
-    const bool changed = ui.slider(id.c_str(), &value, low, high, "%.0f%%", 0);
+    const bool changed = ui.slider(id.c_str(), &value, low, high, seconds ? "%.0f" : "%.0f%%", 0);
     ui.popColor(6);
     if (!std::isfinite(value)) return false;
     value = std::clamp(value, low, high);
     const auto tone = ui.hovered(0) ? ink : brass;
     ui.rectangle(list, {x-inset,y-inset}, {x+inset,y+inset}, tone, inset, 0);
-    const auto caption = Locales().Format("number.percent", {std::to_string(static_cast<int>(std::round(value)))});
+    const auto digits = std::to_string(static_cast<int>(std::round(value)));
+    const auto caption = seconds ? digits : Locales().Format("number.percent", {digits});
     ui.paintText(list, {p.x+width-Measure(caption), y-em*.5F}, ink, caption.data(), caption.data()+caption.size());
     return changed;
 }
 
-void Settings()
+void IdleSettings(const Meter& live)
+{
+    Section(T("menu.idle.title"), MenuMark::clock, nullptr, MenuMark::none, true);
+    const auto choose = [](std::string_view key, HudShape& value) {
+        if (!MenuCombo(Field(key), T(idleLabels[static_cast<unsigned>(value)]))) return;
+        for (unsigned i = 0; i < idleLabels.size(); ++i) {
+            const auto shape = static_cast<HudShape>(i);
+            if (ui.select(Label(idleLabels[i]).c_str(), shape == value, 0, {})) {
+                value = shape;
+                SavePreferences();
+            }
+        }
+        ui.endCombo();
+    };
+    const auto duration = [](std::string_view key, unsigned& value) {
+        float seconds = static_cast<float>(value);
+        if (!MeterSlider(key, seconds, 1, 120, true) || !std::isfinite(seconds)) return;
+        const auto next = static_cast<unsigned>(std::clamp(std::round(seconds), 1.F, 120.F));
+        if (value != next) {
+            value = next;
+            SavePreferences();
+        }
+    };
+    auto& display = preferences.display;
+    choose("menu.idle.combat", display.combat);
+    choose("menu.idle.report", display.report);
+    duration("menu.idle.delay", display.reportSeconds);
+    choose("menu.idle.mode", display.idle);
+    duration("menu.idle.peek", display.peekSeconds);
+    Note(T("menu.idle.hint"));
+    const auto preview = preferences.pin == playerRef ? T("menu.idle.player") :
+        !preferences.pin || preferences.pinName.empty() ? T("menu.idle.top") : preferences.pinName.c_str();
+    if (MenuCombo(Field("menu.idle.pin"), preview)) {
+        const auto option = [](Id id, const std::string& name) {
+            const auto label = name + "###pin" + std::to_string(id);
+            if (!ui.select(label.c_str(), id == preferences.pin, 0, {})) return;
+            preferences.pin = id;
+            preferences.pinName = id && id != playerRef ? name : std::string{};
+            SavePreferences();
+        };
+        option(0, T("menu.idle.top"));
+        option(playerRef, T("menu.idle.player"));
+        for (const auto& [id, actor] : live.Roster())
+            if (actor.RuntimeId() != playerRef) option(actor.RuntimeId(), ActorName(actor));
+        ui.endCombo();
+    }
+    MenuTip(T("menu.idle.pin_hint"));
+    Note(T("menu.idle.resize"));
+}
+
+void Settings(const Meter& live)
 {
     if (Section(T("menu.design.meter"), MenuMark::none, "menu.design.reset", MenuMark::reset)) {
+        preferences.small = smallDefault;
+        preferences.micro = microDefault;
         preferences.position = defaultPosition;
         preferences.size = defaultSize;
         preferences.scale = 1.F;
@@ -1444,6 +1542,7 @@ void Settings()
         preferences.alpha = std::clamp(opacity / 100.F, .30F, 1.F);
         SavePreferences();
     }
+    IdleSettings(live);
     Section(T("menu.design.keys"), MenuMark::keys, nullptr, MenuMark::none, true);
     if (ui.frameCount) DrawBindingRecorder();
     else LegacyBindingPicker();
@@ -1514,7 +1613,7 @@ void HudSpace(Vec2 size)
 
 void HudRect(DrawList* list, Vec2 start, Vec2 end, unsigned color, float radius)
 {
-    ui.rectangle(list, Pixels(start), Pixels(end), color, radius * HudScale(), 0);
+    ui.rectangle(list, Pixels(start), Pixels(end), Faded(color), radius * HudScale(), 0);
 }
 
 struct HudHit { bool clicked{}, hovered{}, held{}; };
@@ -1562,7 +1661,7 @@ bool HudCell(DrawList* list, Vec2 pos, float width, float height, std::string_vi
     }
     if (right) pos.x += std::max(0.0F, width - measured);
     pos.y += std::floor((height - ui.fontSize() / HudScale()) * 0.5F);
-    ui.paintText(list, Pixels(pos), color, text.data(), text.data() + text.size());
+    ui.paintText(list, Pixels(pos), Faded(color), text.data(), text.data() + text.size());
     return clipped;
 }
 
@@ -1586,7 +1685,7 @@ void HudRule(DrawList* list, Vec2 p, float width)
 void Stroke(DrawList* list, Vec2 origin, float x1, float y1, float x2, float y2, unsigned color, float weight = 1.5F)
 {
     if (ui.line) ui.line(list, Pixels({origin.x+x1, origin.y+y1}), Pixels({origin.x+x2, origin.y+y2}),
-        color, weight*HudScale());
+        Faded(color), weight*HudScale());
 }
 
 constexpr float gestureWidth = 54;
@@ -1639,7 +1738,7 @@ void NavTab(DrawList* list, Vec2 pos, float width, bool right, bool hovered)
     if (cut) {
         // Clockwise winding keeps the antialiased edge outside either bevel.
         ui.triangle(list, Pixels({inner,top}), Pixels({std::max(inner,tip),bottom}),
-            Pixels({std::min(inner,tip),bottom}), fill);
+            Pixels({std::min(inner,tip),bottom}), Faded(fill));
     }
     const Vec2 origin{outer,top};
     Stroke(list, origin, 0,bottom-top, 0,0, edge, 1);
@@ -2130,14 +2229,20 @@ void DrawHudSkill(DrawList* list, Vec2 pos, float width, const Skill& skill, dou
     clipped |= HudCell(list, {shareX + 4, pos.y}, columns.share - 4, 20, share, accent, true);
     clipped |= HudCell(list, {amountX + 4, pos.y}, columns.amount - 4, 20, amount, ink, true);
     const auto stats = Locales().Format("hud.skill.range", {Average(skill), Minimum(skill), Number(skill.maximum)});
-    const auto crit = liveMode < 2 ? Locales().Format("hud.skill.crit", {Percent(skill.criticalHits, skill.physicalHits)}) : std::string{};
+    const auto crit = skill.applications ? (skill.durationMs ?
+        Locales().Format("hud.skill.layer_time", {Number(skill.durationMs / 1000.0)}) : std::string{}) :
+        liveMode < 2 ? Locales().Format("hud.skill.crit", {Percent(skill.criticalHits, skill.physicalHits)}) : std::string{};
     const float critWidth = crit.empty() ? 0 : std::min(width * .33F, TextWidth(crit) + 8);
     clipped |= HudCell(list, {pos.x + 6, pos.y + 19}, width - 12 - critWidth, 18, stats, muted);
     clipped |= HudCell(list, {end - critWidth, pos.y + 19}, critWidth, 18, crit, muted, true);
-    if (hit.hovered && (clipped || skill.physicalHits) && ui.beginTooltip()) {
+    if (hit.hovered && (clipped || skill.physicalHits || skill.applications) && ui.beginTooltip()) {
         Text(label);
         Text(count + "   " + share + "   " + amount);
         Text(stats);
+        if (skill.applications) {
+            Text(crit);
+            Text(T("detail.layer_hint"));
+        }
         if (skill.physicalHits) Text(Locales().Format("detail.skill_crit", {
             Number(100.0 * skill.criticalHits / skill.physicalHits), std::to_string(skill.criticalHits),
             std::to_string(skill.physicalHits)}));
@@ -2168,7 +2273,7 @@ void DrawHudDetail(const Encounter& fight, HudPage page, const std::vector<HudDe
             if (values.empty()) values.resize(last - first);
             auto& text = values[index - first];
             text.label = SkillName(*skill);
-            text.count = skill->OnlyTicks() ? SkillCount(*skill) :
+            text.count = skill->OnlyTicks() || skill->applications ? SkillCount(*skill) :
                 Locales().Format("hud.skill.events", {std::to_string(skill->Count())});
             text.share = Percent(skill->total, total);
             text.amount = Number(skill->total);
@@ -2289,6 +2394,8 @@ void HudFooter(const Encounter* fight, double total, bool interactive, float wid
         HudCell(list, {start.x + width - room, start.y + footerHeight - tabHeight}, room, tabHeight, summary, brass, true);
     }
 }
+
+#include "HudCompact.inl"
 }
 
 void PublishBindings(BindingIndex index)
@@ -2317,6 +2424,29 @@ void ConfigureOverlay(std::filesystem::path journalFolder, void (*request)())
         if (!value.is_array() || value.size() != 2) return fallback;
         return Vec2{number(value[0], fallback.x, low, 16384), number(value[1], fallback.y, low, 16384)};
     };
+    const auto shape = [&](const char* key, HudShape fallback) {
+        const auto& value = field(key);
+        return value.is_number_integer() && value >= 0 && value < idleLabels.size()
+            ? static_cast<HudShape>(value.get<unsigned>()) : fallback;
+    };
+    // Revision 3 had one delay for both the report and the hotkey preview.
+    const auto oldDelay = number(field("idle_seconds"),8,1,120);
+    auto& display = preferences.display;
+    display.combat = shape("combat_mode", HudShape::full);
+    display.report = shape("report_mode", HudShape::full);
+    display.idle = shape("idle_mode", HudShape::full);
+    display.reportSeconds = static_cast<unsigned>(number(field("report_seconds"),oldDelay,1,120));
+    display.peekSeconds = static_cast<unsigned>(number(field("peek_seconds"),oldDelay,1,120));
+    const auto pin = field("micro_actor"), name = field("micro_name");
+    if (pin.is_number_integer() && pin > 0 && pin <= UINT32_MAX) {
+        preferences.pin = pin.get<Id>();
+        if (name.is_string()) preferences.pinName = name.get<std::string>();
+    }
+    // Each visible shape has independent geometry.
+    preferences.small.position = pair("small_position", smallDefault.position,-1);
+    preferences.micro.position = pair("micro_position", microDefault.position,-1);
+    preferences.small.width = number(field("small_width"),306,260,16384);
+    preferences.micro.width = number(field("micro_width"),238,210,16384);
     preferences.position = pair("position", defaultPosition, 0);
     preferences.size = pair("size", defaultSize, 100);
     if (preferences.size.x == 520 && preferences.size.y == 247 && !saved.contains("layout_revision"))
@@ -2373,18 +2503,74 @@ static bool DrawOverlayFrame(const HudSnapshot& snapshot, bool nativeMenuOpen, b
 {
     const bool holding = gesture == HudGesture::hold;
     overlay->BlockUserInput.store(holding);
+    const auto now = GetTickCount64();
+    const auto prior = idleHud.shape;
+    const auto previousPhase = idleHud.phase;
+    const auto encounter = snapshot.current ? snapshot.current->id : 0u;
+    const bool began = encounter && idleHud.fight != encounter;
+    const HudDisplay unavailable{HudShape::full,HudShape::full,HudShape::full};
+    const bool advance = idleHud.Step(now, snapshot.activeSeats ? preferences.display : unavailable,
+        encounter, snapshot.lastHostile, snapshot.engaged, menuInteractive, gesture);
+    if (began || (previousPhase == HudPhase::combat && idleHud.phase == HudPhase::report && !idleHud.editing)) {
+        livePrevious = false;
+        ShowHudPage(HudPage::ranking);
+    }
     if (nativeMenuOpen) {
-        dragging = false;
+        dragging = resizingCompact = false;
         RecordLayout(false, false);
         return false;
     }
-    if (gesture == HudGesture::tap) {
+    if (advance) {
         liveMode = (liveMode + 1) % modes.size();
         ShowHudPage(HudPage::ranking);
     }
-    const bool interactive = holding || menuInteractive;
-    const bool mouseDown = interactive && ui.mouseDown(0);
-    const auto& displayedFight = snapshot.current && !(livePrevious && snapshot.previous) ? snapshot.current : snapshot.previous;
+    const auto requested = idleHud.shape;
+    const bool compact = requested == HudShape::micro || requested == HudShape::small;
+    const bool mouseDown = idleHud.editing && ui.mouseDown(0);
+    if (!mouseDown || prior != requested) dragging = resizingCompact = false;
+    if (!mouseDown && dirtyLayout) RecordLayout(false,false);
+    RefreshClientSize();
+    auto& layout = requested == HudShape::micro ? preferences.micro : preferences.small;
+    auto& position = compact ? layout.position : preferences.position;
+    const float width = clientSize.x ? clientSize.x : 1920.F;
+    const float height = clientSize.y ? clientSize.y : 1080.F;
+    const float minWidth = requested == HudShape::micro ? 210.F : 260.F;
+    const float compactHeight = requested == HudShape::micro ? 36.F : 140.F;
+    const auto target = [&] {
+        const auto size = Pixels(compact ? Vec2{layout.width,compactHeight} :
+            Vec2{std::max(320.F,preferences.size.x),std::max(206.F,preferences.size.y)});
+        const float right = width-size.x-30*HudScale();
+        const float anchor = requested == HudShape::micro ? height-size.y-48*HudScale() : 42*HudScale();
+        return FitHudBox({position.x < 0 ? right : position.x, position.y < 0 ? anchor : position.y,
+            size.x,size.y}, width,height);
+    };
+    if (dragging || (compact && resizingCompact)) {
+        Vec2 mouse;
+        ui.mousePosition(&mouse);
+        auto bounds = target();
+        if (dragging) {
+            bounds.x = mouse.x - dragOffset.x;
+            bounds.y = mouse.y - dragOffset.y;
+        } else {
+            bounds.w = std::clamp(mouse.x+resizeOffset-bounds.x,minWidth*HudScale(),std::max(width,minWidth*HudScale()));
+            layout.width = bounds.w/HudScale();
+        }
+        bounds = FitHudBox(bounds,width,height);
+        position = {bounds.x,bounds.y};
+        dirtyLayout = true;
+    }
+    static bool wasMoving{};
+    const auto pose = hudMotion.Update(requested,target(),now,resetLayout);
+    // Commit the exact destination before reading back interactive ImGui geometry.
+    const bool settled = wasMoving && !pose.moving;
+    wasMoving = pose.moving;
+    if (!pose.alpha && requested == HudShape::hidden) {
+        resetLayout = false;
+        return false;
+    }
+    const bool interactive = idleHud.editing && !pose.moving;
+    const bool full = pose.face == HudShape::full;
+    const auto& displayedFight = snapshot.current && !(full && livePrevious && snapshot.previous) ? snapshot.current : snapshot.previous;
     const auto* fight = displayedFight.get();
     const auto& rankingOwner = fight ? displayedFight : snapshot.waiting;
     if (!rankingOwner) return false;
@@ -2394,70 +2580,81 @@ static bool DrawOverlayFrame(const HudSnapshot& snapshot, bool nativeMenuOpen, b
         hudFightStart = rows.start;
         ShowHudPage(HudPage::ranking);
     }
-    RefreshClientSize();
-    constexpr Vec2 minSize{320, 206};
-    const auto minPixels = Pixels(minSize);
-    const Vec2 maxPixels{clientSize.x ? std::max(clientSize.x, minPixels.x) : FLT_MAX,
-        clientSize.y ? std::max(clientSize.y, minPixels.y) : FLT_MAX};
-    if (!mouseDown) dragging = false;
-    if (dragging) {
-        Vec2 mouse;
-        ui.mousePosition(&mouse);
-        preferences.position = {std::max(0.F, mouse.x - dragOffset.x), std::max(0.F, mouse.y - dragOffset.y)};
-        dirtyLayout = true;
-    }
-    if (resetLayout || dragging) {
-        const auto size = Pixels(preferences.size);
-        ui.nextPosition({std::min(preferences.position.x, std::max(0.F, maxPixels.x - std::max(minPixels.x, size.x))),
-            std::min(preferences.position.y, std::max(0.F, maxPixels.y - std::max(minPixels.y, size.y)))}, condAlways, {});
-    }
-    if (!interactive || resetLayout) ui.nextSize(Pixels(preferences.size), condAlways);
-    resetLayout = false;
-    ui.constrainSize(minPixels, maxPixels, nullptr, nullptr);
-    ui.opacity(preferences.alpha);
+    const auto& b = pose.box;
+    const bool allowResize = full && interactive;
     const auto baseFont = ui.fontSize();
-    ui.styleColor(2, surface);           // ImGuiCol_WindowBg
-    ui.styleColor(5, border);            // ImGuiCol_Border
-    ui.styleVec(2, Pixels({hudInset, hudInset})); // ImGuiStyleVar_WindowPadding
-    ui.styleFloat(3, 3 * HudScale()); // ImGuiStyleVar_WindowRounding
-    ui.styleFloat(4, 1);                 // ImGuiStyleVar_WindowBorderSize
-    ui.styleVec(14, {0, 0});             // ImGuiStyleVar_ItemSpacing
-    const int flags = noTitle | noSavedSettings | noMove | noCollapse | noFocusOnAppearing | noScrollbar | noScrollWithMouse |
-        (interactive ? 0 : noInput | noResize);
-    const bool visible = ui.begin(Label("hud.window").c_str(), nullptr, flags);
+    const bool applyBounds = resetLayout || dragging || !allowResize || prior != requested || settled;
+    if (applyBounds) ui.nextPosition({b.x,b.y},condAlways,{});
+    if (!allowResize || resetLayout || prior != requested || settled) ui.nextSize({b.w,b.h},condAlways);
+    resetLayout = false;
+    if (allowResize) {
+        const auto low = Pixels({320,206});
+        ui.constrainSize(low,{std::max(low.x,width),std::max(low.y,height)},nullptr,nullptr);
+    }
+    // Preserve the normal font scale outside this window, including the settings page.
+    struct RestoreStyle {
+        ~RestoreStyle() { motionScale = drawAlpha = 1.F; }
+    } restore;
+    const auto natural = Pixels(full ? preferences.size : pose.face == HudShape::small ?
+        Vec2{preferences.small.width,140} : Vec2{preferences.micro.width,36});
+    if (pose.moving) motionScale = std::clamp(std::min(b.w/natural.x,b.h/natural.y),.25F,1.F);
+    drawAlpha = pose.alpha * pose.content;
+    ui.opacity(preferences.alpha*pose.alpha);
+    ui.styleColor(2,surface);
+    ui.styleColor(5,Faded(border));
+    ui.styleVec(2,full ? Pixels({hudInset,hudInset}) : Vec2{});
+    ui.styleVec(5,{1,1}); // ImGuiStyleVar_WindowMinSize
+    ui.styleFloat(3,(full?3:6)*HudScale());
+    ui.styleFloat(4,1);
+    ui.styleVec(14,{0,0});
+    ui.styleFloat(0,std::max(.001F,drawAlpha)); // ImGui alpha for standard widgets
+    const int flags = noTitle|noSavedSettings|noMove|noCollapse|noFocusOnAppearing|noScrollbar|noScrollWithMouse|
+        (interactive ? 0 : noInput) | (allowResize ? 0 : noResize);
+    const bool visible = ui.begin(Label("hud.window").c_str(),nullptr,flags);
+    HudBox actual = b;
     if (visible) {
-        if (baseFont > 0) ui.fontScale(hudFont * HudScale() / baseFont);
+        if (baseFont>0) ui.fontScale((full?hudFont:15.F)*HudScale()/baseFont);
         Vec2 available;
         ui.available(&available);
         available = LayoutUnits(available);
-        const bool partial = snapshot.activeSeats && (snapshot.activeSeats < captureSeatCount || !snapshot.nativeHealthWrite);
-        HudHeading(fight, snapshot, partial, interactive, available.x, hudKey.Feedback());
-        if (snapshot.activeSeats) {
-            const auto page = hudPage;
-            const auto& detail = CachedHudDetails(displayedFight, page);
-            const float bodyHeight = available.y - headingHeight - enemiesHeight - footerHeight;
-            const auto height = page == HudPage::member && liveMode < 4 ? skillHeight : rowHeight;
-            const auto capacity = static_cast<std::size_t>(std::max(1.F, std::floor((bodyHeight - columnHeight) / height)));
-            const auto count = page == HudPage::ranking ? rows.members.size() : detail.size();
-            const auto begin = HudCursor();
-            double total{};
-            if (page == HudPage::ranking) total = HudRanking(rows, rankingOwner, interactive, available.x, capacity);
-            else {
-                DrawHudDetail(rows, page, detail, available.x, capacity, interactive);
-                for (const auto& [id, member] : rows.members) total += Metric(member, liveMode);
-            }
-            const auto end = HudCursor();
-            const float remaining = bodyHeight - (end.y - begin.y);
-            if (remaining > 0) HudSpace({1, remaining});
-            if (page == hudPage) HudPageControls(fight, page, count, capacity, interactive, available.x);
-            else HudSpace({1, enemiesHeight});
-            HudFooter(fight, total, interactive, available.x);
-        } else Text(T("hud.hint.log"));
+        if (!full) CompactHud(rankingOwner,pose.face,interactive,available);
+        else {
+            const bool partial = snapshot.activeSeats && (snapshot.activeSeats < captureSeatCount || !snapshot.nativeHealthWrite);
+            HudHeading(fight, snapshot, partial, interactive, available.x, hudKey.Feedback());
+            if (snapshot.activeSeats) {
+                const auto page = hudPage;
+                const auto& detail = CachedHudDetails(displayedFight, page);
+                const float bodyHeight = available.y - headingHeight - enemiesHeight - footerHeight;
+                const auto rowStep = page == HudPage::member && liveMode < 4 ? skillHeight : rowHeight;
+                const auto capacity = static_cast<std::size_t>(std::max(1.F, std::floor((bodyHeight - columnHeight) / rowStep)));
+                const auto count = page == HudPage::ranking ? rows.members.size() : detail.size();
+                const auto begin = HudCursor();
+                double total{};
+                if (page == HudPage::ranking) total = HudRanking(rows, rankingOwner, interactive, available.x, capacity);
+                else {
+                    DrawHudDetail(rows, page, detail, available.x, capacity, interactive);
+                    for (const auto& [id, member] : rows.members) total += Metric(member, liveMode);
+                }
+                const auto end = HudCursor();
+                const float remaining = bodyHeight - (end.y - begin.y);
+                if (remaining > 0) HudSpace({1, remaining});
+                if (page == hudPage) HudPageControls(fight, page, count, capacity, interactive, available.x);
+                else HudSpace({1, enemiesHeight});
+                HudFooter(fight, total, interactive, available.x);
+            } else Text(T("hud.hint.log"));
+        }
+        if (interactive) {
+            Vec2 pos,size;
+            ui.getPosition(&pos);
+            ui.getSize(&size);
+            actual = {pos.x,pos.y,size.x,size.y};
+        }
     }
-    RecordLayout(mouseDown, interactive);
+    RecordLayout(mouseDown, allowResize && visible);
     ui.end();
-    ui.popStyle(4);
+    ui.popStyle(6);
     ui.popColor(2);
+    if (interactive && visible) ShapeDock(actual,baseFont);
     return visible;
 }
 
@@ -2477,10 +2674,10 @@ bool DrawOverlay(const HudSnapshot& snapshot, bool nativeMenuOpen)
     return DrawOverlayFrame(snapshot, nativeMenuOpen, mainOpen && main->BlockUserInput.load(), gesture);
 }
 
-void DrawSettings()
+void DrawSettings(const Meter& live)
 {
     MenuSheet sheet("##meterSettings");
-    Settings();
+    Settings(live);
 }
 
 void DrawHistory(const Meter& live, unsigned activeSeats)

@@ -40,10 +40,32 @@ struct Skill {
     unsigned physicalHits{}, criticalHits{};
     std::optional<double> minimum;
     unsigned recipients{};  // Actual caster/recipient, before summon credit. 1 self, 2 other, 3 mixed.
+    unsigned applications{};
+    Time durationMs{};
     Json DisplayText() const;
 
-    unsigned Count() const { return hits + ticks; }
-    bool OnlyTicks() const { return ticks && !hits; }
+    unsigned Count() const { return hits + ticks + applications; }
+    bool OnlyTicks() const { return ticks && !hits && !applications; }
+};
+
+// Live only. No per-instance maps in HUD snapshots or saved summaries.
+struct PeriodicLedger {
+    struct Change {
+        std::uint64_t run{};
+        Time span{}, added{};
+        double previous{}, total{};
+        bool first{};
+    };
+    Change Observe(const Json& row, Id source, Id target, Id from, Id to, double amount);
+    double Minimum(Id member, const std::string& key, const Change& update);
+private:
+    struct State {
+        std::uint64_t generation{}, run{};
+        Time lastAge{}, lastTime{}, span{};
+        double total{};
+    };
+    std::map<std::array<std::uint64_t, 10>, State> runs;
+    std::map<Id, std::map<std::string, std::multiset<double>>> totals;
 };
 
 struct Member {
@@ -93,6 +115,12 @@ struct Member {
 
 void OrderDetails(std::vector<Json>& rows, bool outOfOrder = false);
 
+struct LayerTotal {
+    double amount{};
+    Time span{};
+};
+using LayerTotals = std::map<std::uint64_t, LayerTotal>;
+
 struct Encounter {
     unsigned id{};
     Time start{}, end{}, lastSettlement{}, lastEffectiveHeal{};
@@ -111,6 +139,7 @@ struct Encounter {
     std::vector<Json> deaths;
     unsigned zeroSeen{}, zeroOutside{}, zeroDetailed{};
     std::vector<Json> excludedZeros;
+    LayerTotals layers;
 
     std::string Title() const;
     Json TitleText() const;
@@ -124,7 +153,7 @@ public:
     static constexpr Time grace = 15000, differentEnemyGrace = 5000;
     explicit Meter(std::size_t historyLimit = 24, std::size_t detailLimit = 20000) :
         historyLimit(historyLimit), detailLimit(detailLimit) {}
-    void Ingest(const Json& record);
+    void Ingest(Json record);
     void NoteCaptureStatus(unsigned installed, unsigned expected, bool healthWrite);
     void RejectTimestamp() { ++diagnostics["invalid_timestamp"]; }
     void Finish(std::string reason);
@@ -132,6 +161,9 @@ public:
     const std::optional<Encounter>& Current() const { return current; }
     Encounter* ActiveEncounter() { return current ? &*current : nullptr; }
     const std::vector<Encounter>& History() const { return history; }
+    Time ProbeTimeline() const { return now; } // TEMP PM-CLOCK-01
+    Time LastHostile() const { return lastHostile; }
+    bool HudEngaged() const { return current && engagedUntil && now <= engagedUntil; }
     const std::map<Id, Actor>& Roster() const { return roster; }
     bool KnowsActor(Id id) const { return actors.contains(ReportId(id)); }
     bool InParty(Id id) const { return roster.contains(ReportId(id)); }
@@ -142,7 +174,7 @@ public:
     Encounter* SavedEncounter(unsigned id);
     void SetDetailLimit(std::size_t limit) { detailLimit = limit; }
 private:
-    struct Identity { Id base{}, handle{}; bool summoned{}, ended{}; };
+    struct Identity { Id base{}, handle{}; bool summoned{}, ended{}, deleted{}; };
     std::map<Id, Identity> identities;
     std::map<Id, Id> aliases;
     Id nextAlias{0xFFFFFFFEu};
@@ -150,6 +182,8 @@ private:
     const Json& ResolveActors(const Json& input, Json& storage) const;
     std::map<Id, Time> lethalAt, summonEndedAt, summonContactAt;
     std::map<Id, Id> summonOwnerHandles;
+    struct SummonTimer { Id owner, handle; Time sampled, remaining; };
+    std::map<Id, SummonTimer> summonTimers;
     void EndIdentity(Id key);
     // Only the recovery keys touched since the last confirmed combat sample.
     // The other side holds the baseline while live, speculative totals while idle.
@@ -189,10 +223,19 @@ private:
     Member& EnsureMember(const Actor& actor, bool refresh = false);
 
     Time now{}, lastHostile{}, engagedUntil{};
+    Time lastWall{}, excludedTime{};
+    bool paused{};
+    // Only witnessed, unambiguous handles from this encounter may explain late ticks.
+    std::map<Id, std::pair<Id, Id>> casterHandles;
+    std::map<Id, Time> bleedout;
+    void RememberCaster(Id handle, Id id, Id owner);
+    void ResolveCaster(Json& row);
     std::uint64_t lastSequence{};
     unsigned nextId{1};
     std::map<Id, Actor> actors, roster;
     std::optional<Encounter> current;
+    PeriodicLedger periodic;
+    std::map<std::uint64_t, std::optional<LayerTotal>> beforeRecovery;
     std::set<Id> engaged;
     std::map<Id, Time> enemyLastSeen;
     std::set<Id> observedSummons;

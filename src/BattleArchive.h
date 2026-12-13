@@ -26,6 +26,7 @@ struct ArchivedSession {
 struct ArchivedDetail {
     std::vector<Json> events, reconciliation, melee, externalWrites;
     std::size_t page{}, pages{1};
+    LayerTotals layers;
 };
 
 struct ArchivedFight {

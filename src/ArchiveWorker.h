@@ -14,8 +14,10 @@ namespace party {
 class ArchiveWorker {
 public:
     static ArchiveWorker* Start(std::filesystem::path database, std::string session);
+    ~ArchiveWorker();
     void Collect(Meter& meter, Time now, ArchiveLimits limits, bool force = false);
     bool WaitUntilIdle();
+    bool CommitFinal(Meter& meter, Time now, ArchiveLimits limits);
     bool Failed() const { return failed.load(); }
 
 private:
@@ -39,6 +41,7 @@ private:
     std::deque<Job> pending;
     bool scheduled{};
     std::atomic_bool failed{};
+    std::atomic_uint committedFight{};
     // Only accessed by the serialized writer. A new work submission can continue the same fight.
     unsigned prunedFight{};
     bool prunedWithDetail{};

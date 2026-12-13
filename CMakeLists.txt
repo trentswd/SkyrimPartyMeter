@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.26)
-project(SkyrimPartyMeter VERSION 1.0.0 LANGUAGES CXX ASM_MASM)
+project(SkyrimPartyMeter VERSION 1.1.0 LANGUAGES CXX ASM_MASM)
 
 set(PARTY_METER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}")
 include(cmake/Locales.cmake)
@@ -33,7 +33,7 @@ add_library(SkyrimPartyMeter SHARED
     src/Plugin.cpp src/Overlay.cpp src/ArchiveWorker.cpp
     $<TARGET_OBJECTS:PartyPhysicalContact>
 )
-target_compile_definitions(SkyrimPartyMeter PRIVATE PARTY_PHYSICAL_ENTRY WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_definitions(SkyrimPartyMeter PRIVATE PARTY_METER_VERSION="${PROJECT_VERSION}" PARTY_METER_BUILD_LABEL="${PROJECT_VERSION}" PARTY_PHYSICAL_ENTRY WIN32_LEAN_AND_MEAN NOMINMAX)
 # Use the same public headers and compiler settings as the tested plugin.
 # Build CommonLib with its own flags and link its static archive.
 target_include_directories(SkyrimPartyMeter PRIVATE third_party/CommonLibSSE-NG/include)

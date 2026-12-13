@@ -4,6 +4,7 @@
 #include "AuditedCall.h"
 #include "BindingIndex.h"
 #include "Meter.h"
+#include "JournalExit.h"
 #include "MeleeAttempt.h"
 #include "CaptureChain.h"
 #include "HudSnapshot.h"
@@ -11,6 +12,8 @@
 #include "Localization.h"
 #include "Overlay.h"
 #include "ResourceWriteProbe.h"
+#include "HealthGapProbe.h"
+#include "VmClockProbe.h"
 #include "ResourceWriteSource.h"
 #include "SourceEvidence.h"
 #include "FollowerEvidence.h"
@@ -42,7 +45,7 @@ namespace {
 using namespace party;
 using AV = RE::ActorValue;
 enum class Channel { health, actorValue, effect, hit, contact, attempt, graphAttempt, death, application, effectStart, effectEnd,
-    scriptResource, scriptSplatter, externalResource };
+    scriptResource, scriptSplatter, externalResource, pause, formDeleted };
 constexpr std::array values{AV::kHealth, AV::kMagicka, AV::kStamina};
 constexpr std::array valueNames{"health", "magicka", "stamina"};
 static_assert(valueNames.size() == ResourceWriteProbe::sampleLimits.size());
@@ -53,10 +56,12 @@ struct Raw {
     Time time{};
     std::uint64_t seq{};
     std::uintptr_t resourceCaller{};
+    std::uintptr_t effectSlot{};
     const CombatResourcePath* combatPath{};
     Id source{}, target{}, spell{}, effect{}, projectile{}, attackSpell{};
     Id sourceRef{}, carrier{}, hitWeapon{}, effectHolder{};
-    Id meleeFocus{};
+    Id meleeFocus{}, casterHandle{};
+    bool paused{}, bleedoutBefore{}, bleedoutAfter{};
     float focusDistance{-1.f}, victimDistance{-1.f};
     MeleeSignal meleeSignal;
     bool unarmed{}, exactMeleeTarget{};
@@ -70,6 +75,7 @@ struct Raw {
     std::int8_t capacityModifier{-1};
     float effective{}, resistedPhysical{}, resistedTyped{}, reflected{}, percentBlocked{}, physical{}, hitTotal{};
     float configuredMagnitude{}, activeMagnitude{};
+    float effectAge{};
     std::uint32_t hitFlags{}, effectFlags{};
     unsigned declaredValues{}, runtimeValues{};
     bool weaponContact{}, exactPhysical{}, nestedDamage{}, blocked{}, sneak{}, critical{}, ranged{};
@@ -94,7 +100,8 @@ Time Now()
 }
 
 Meter meter;
-std::mutex queueMutex, meterMutex;
+std::mutex queueMutex;
+std::timed_mutex meterMutex;
 constexpr std::size_t captureCapacity = 8192;
 // Reserve both buffers before activating capture. Only the game thread reads the drained batch.
 std::vector<Raw> queue, drainBuffer;
@@ -106,6 +113,7 @@ std::atomic<DWORD> captureGameThread{};
 bool captureReady{}, firstSample{true};
 bool hudReady{}, healthWriteReady{}, hitDataReady{};
 bool resourceProbeEnabled{};
+bool fieldProbeEnabled{};
 bool compatibilitySamples{};
 bool meleeGamePaused{};
 ResourceWriteProbe resourceProbe;
@@ -165,6 +173,11 @@ std::array<bool, 2> combatPathAvailable{};
 unsigned captureSeats{};
 std::atomic<std::shared_ptr<const HudSnapshot>> hudSnapshot;
 std::atomic_bool nativeMenuOpen{true}, menuCheckpoint{}, returnedToTitle{};
+std::atomic_bool desktopRequested{};
+std::mutex exitMutex;
+std::condition_variable exitFinished;
+bool desktopCommitted{};
+std::atomic<RE::FxDelegateHandler::CallbackFn*> originalDesktop{};
 Id lastArea{};
 Time lastPoll{}, lastSnapshot{}, nextHudSnapshot{};
 ArchiveWorker* archive{};
@@ -221,6 +234,7 @@ struct Transaction {
     std::array<float, 3> before{}, maxima{}, children{}, boundedChildren{};
     std::array<float, 3> childMaxima{};
     float witnessedCapacity{};
+    bool observeLife{};
     std::array<RestorationWitness, 3> restorations{};
     std::array<bool, 3> independentChild{};
 
@@ -230,6 +244,9 @@ struct Transaction {
         if (!actor || !Capturing()) mask = 0;
         auto* owner = actor && mask ? actor->AsActorValueOwner() : nullptr;
         if (!owner) mask = 0;
+        // The life-state bits belong to ActorState itself; never follow a scene pointer here.
+        observeLife = (mask & 1u) && GetCurrentThreadId() == captureGameThread.load(std::memory_order_relaxed);
+        if (observeLife) info.bleedoutBefore = actor->AsActorState()->IsBleedingOut();
         for (unsigned i = 0; i < values.size(); ++i) {
             if (mask & (1u << i)) {
                 before[i] = owner->GetActorValue(values[i]);
@@ -285,6 +302,8 @@ struct Transaction {
             raw.nestedMaximumChange = childMaxima[i];
             if (parent) parent->childMaxima[i] += maximumChange;
             raw.delta = ownChange;
+            if (observeLife && i == 0 && ownChange > epsilon)
+                raw.bleedoutAfter = actor->AsActorState()->IsBleedingOut();
             raw.restoration = restorations[i];
             raw.effective = effective;
             raw.nestedDamage = independentChild[i];
@@ -555,11 +574,14 @@ struct ObserveEffectChange {
 #if defined(_MSC_VER) && defined(_M_X64)
         if (resourceProbeEnabled) caller = reinterpret_cast<std::uintptr_t>(_ReturnAddress());
 #endif
-        const Raw change{.resourceCaller = caller, .source = caster ? caster->GetFormID() : 0, .spell = spell ? spell->GetFormID() : 0,
+        const Raw change{.resourceCaller = caller, .effectSlot = reinterpret_cast<std::uintptr_t>(effect),
+            .source = caster ? caster->GetFormID() : 0, .spell = spell ? spell->GetFormID() : 0,
             .effect = setting ? setting->GetFormID() : 0, .effectHolder = holder ? holder->GetFormID() : 0,
+            .casterHandle = caster ? 0u : effect->caster.native_handle(),
             .av = applied, .channel = Channel::effect,
             .requested = requested, .configuredMagnitude = effect->effect ? effect->effect->effectItem.magnitude : 0,
-            .activeMagnitude = effect->magnitude, .effectFlags = setting ? setting->data.flags.underlying() : 0,
+            .activeMagnitude = effect->magnitude, .effectAge = effect->elapsedSeconds,
+            .effectFlags = setting ? setting->data.flags.underlying() : 0,
             .declaredValues = declared, .runtimeValues = Mask(effect->actorValue), .instance = effect->usUniqueID,
             .periodic = effect->duration > 0 || (spell && spell->GetCastingType() == RE::MagicSystem::CastingType::kConcentration),
             .hostileEffect = setting && (setting->IsHostile() || setting->IsDetrimental()),
@@ -572,7 +594,9 @@ struct ObserveEffectChange {
 struct HitEvents final : RE::BSTEventSink<RE::TESHitEvent> {
     RE::BSEventNotifyControl ProcessEvent(const RE::TESHitEvent* hit, RE::BSTEventSource<RE::TESHitEvent>*) override
     {
-        if (hit && hit->target && hit->cause) {
+        // A TESHitEvent also fires on terrain and activators. Only an actor
+        // victim can corroborate our contact/AV records. Keep non-actor causes.
+        if (hit && hit->target && hit->cause && hit->target->Is(RE::FormType::ActorCharacter)) {
             Raw raw{};
             raw.channel = Channel::hit;
             raw.target = hit->target->GetFormID();
@@ -766,6 +790,18 @@ struct DeathEvents final : RE::BSTEventSink<RE::TESDeathEvent> {
     }
 } deathEvents;
 
+// A real Form deletion differs from a death, unload or temporary loss of 3D.
+// Copy only the identifier; no lookup or dereference from the event sink.
+struct DeletedForms final : RE::BSTEventSink<RE::TESFormDeleteEvent> {
+    RE::BSEventNotifyControl ProcessEvent(const RE::TESFormDeleteEvent* event,
+        RE::BSTEventSource<RE::TESFormDeleteEvent>*) override
+    {
+        if (Capturing() && event && event->formID >= 0xFF000000u && event->formID != 0xFFFFFFFFu)
+            Push(Raw{.target = event->formID, .channel = Channel::formDeleted});
+        return RE::BSEventNotifyControl::kContinue;
+    }
+} deletedForms;
+
 void SnapshotApplicationCaster(RE::TESObjectREFR* caster, Raw& raw)
 {
     if (!caster) return;
@@ -845,8 +881,53 @@ struct FollowerEvents final : RE::BSTEventSink<SKSE::ModCallbackEvent> {
 void ProbeUnknownResourceWrite(const Json& row, std::uintptr_t caller);
 void FlushResourceProbe(Time time, bool boundary = false);
 
+// TEMP PM-GAP-01. Runs in the ordered consumer, never in a gameplay hook.
+void ProbeHealthContinuity(const Json& line)
+{
+    static HealthGapProbe gap;
+    const auto& kind = line.at("type");
+    if (kind=="boundary" || kind=="diagnostic" || (kind=="clock" && line.value("paused",false))) {
+        gap.Reset();
+        return;
+    }
+    if (gap.Full() || !meter.Current()) return;
+    if (kind=="form_deleted" || (kind=="observation" && line.value("av",std::string{})=="health")) {
+        gap.Forget(meter.ReportId(line.value("target",0u)));
+        return;
+    }
+    if (kind!="settlement" || line.at("av")!="health") return;
+    const auto id = meter.ReportId(line.at("target").get<Id>());
+    const auto& fight = *meter.Current();
+    if (!fight.enemies.contains(id)) return;
+    HealthGapProbe::Write row{line.at("t").get<Time>(),line.at("seq").get<std::uint64_t>(),
+        line.at("before").get<double>(),line.at("after").get<double>(),line.at("maximum").get<double>()};
+    if (std::abs(row.maximum-line.value("maximum_before",row.maximum))>.05 ||
+        std::abs(row.after-row.before-line.value("measured_delta",row.after-row.before))>.05) {
+        gap.Forget(id);
+        return;
+    }
+    const auto old = gap.Observe(fight.id,id,row);
+    if (!old) return;
+    SKSE::log::info("[field-gap] fight={} actor={:08X} seq={}->{} dt_ms={} prior_after={} before={} "
+        "difference={} max={} after={} source={:08X} spell={:08X} effect={:08X} contact={}",
+        fight.id,id,old->seq,row.seq,row.time-old->time,old->after,row.before,row.before-old->after,
+        row.maximum,row.after,line.value("source",0u),line.value("spell",0u),line.value("effect",0u),
+        line.value("hit_seq",std::uint64_t{}));
+}
+
+CombatPause ReadCombatPause(RE::UI* ui)
+{
+    auto* main = RE::Main::GetSingleton();
+    const auto* timer = RE::BSTimer::GetSingleton();
+    return {ui && ui->GameIsPaused(), ui && ui->IsMenuOpen("Loading Menu"),
+        main && main->GetRuntimeData().freezeTime, timer ? timer->pauseCount : 0u};
+}
+
+#include "VmClockProbe.inl"
+
 void Emit(Json& line)
 {
+    if (fieldProbeEnabled) ProbeHealthContinuity(line);
     if (resourceProbeEnabled) {
         const auto marker = line.find("_probe_caller");
         if (marker != line.end()) {
@@ -857,7 +938,20 @@ void Emit(Json& line)
             return;
         }
     }
-    meter.Ingest(line);
+    const bool pauseMarker = line.at("type") == "clock" && line.contains("paused");
+    if (pauseMarker) {
+        static bool wasPaused{};
+        const bool pause = line.at("paused").get<bool>();
+        if (pause != wasPaused) {
+            SKSE::log::info("[meter-clock] wall_ms={} paused={}", line.at("t").get<Time>(), pause);
+            wasPaused = pause;
+        }
+    }
+    const auto ticket = pauseMarker && vmClockAudit.enabled ? line.value("_vm_clock",std::uint64_t{}) : 0;
+    if (ticket) line.erase("_vm_clock");
+    if (vmClockAudit.enabled && line.at("type") == "boundary") vmClockAudit.probe.Reset();
+    meter.Ingest(std::move(line));
+    if (ticket) vmClockAudit.Emit(ticket,meter);
 }
 
 void Record(Json line)
@@ -865,8 +959,8 @@ void Record(Json line)
     if (line.at("type") == "boundary" || line.at("type") == "header") {
         followerEvidence.Flush(line.value("t", Time{}), Emit, true);
         followerEvidence.Clear();
-        Emit(line);
         if (resourceProbeEnabled && line.at("type") == "boundary") FlushResourceProbe(line.at("t"), true);
+        Emit(line);
     } else if (!followerEvidence.Push(std::move(line))) {
         meter.RejectTimestamp();
         if (meter.Diagnostics().at("invalid_timestamp") == 1)
@@ -894,6 +988,8 @@ std::string Name(RE::TESForm* form)
 }
 
 std::map<Id, Id> shoutByVoiceSpell;
+const RE::TESFaction* currentFollower{};
+const RE::TESFaction* dismissedFollower{};
 struct V7Skills {
     Id benor{}, marcus{}, miraak{}, scorch{}, drain{}, drainListener{}, healOther{}, healingHands{};
     Id rescue{}, rescueAfterglow{}, rescueInstant{}, rescueRecipient{}, miraakRoot{}, miraakLauncher{}, miraakImpact{}, miraakDamage{};
@@ -903,6 +999,8 @@ void IndexForms()
 {
     auto* data = RE::TESDataHandler::GetSingleton();
     if (!data) return;
+    currentFollower = data->LookupForm<RE::TESFaction>(0x5C84E, "Skyrim.esm");
+    dismissedFollower = data->LookupForm<RE::TESFaction>(0x5C84C, "Skyrim.esm");
     const auto id = [](const RE::TESForm* form) -> Id { return form ? form->GetFormID() : 0; };
     constexpr std::string_view benor = "V7 - Benor Combat.esp";
     constexpr std::string_view marcus = "V7 - Marcus Combat.esp";
@@ -983,7 +1081,12 @@ void RecordFollowerHint(const Raw& raw)
 
 bool Team(RE::Actor* actor)
 {
-    return actor && (actor->IsPlayerRef() || actor->IsPlayerTeammate());
+    if (!actor) return false;
+    if (actor->IsPlayerRef() || actor->IsPlayerTeammate()) return true;
+    // Some AI packages temporarily clear the teammate bit while casting.
+    // Only the game-thread roster poll may inspect the live faction state.
+    return RetainFollower(*actor, currentFollower, dismissedFollower, meter, SceneReady,
+        [] { return RE::PlayerCharacter::GetSingleton(); });
 }
 
 struct MeleeGraphContext {
@@ -1253,13 +1356,17 @@ Json Describe(RE::Actor* actor, RE::Actor* owner)
         row["alive"] = !actor->IsDead() && actor->AsActorValueOwner()->GetActorValue(AV::kHealth) > 0;
     }
     if (actor->IsSummoned()) row["summoned"] = true;
+    if (actor->AsActorState()->IsBleedingOut()) row["bleedout"] = true;
     return row;
 }
 
 // Some summons have a teammate flag but no commanding actor on their process.
 // The caster's active summon effect carries the exact spawned actor handle.
-void CollectSummons(RE::Actor* holder, std::map<Id, NativeActorEvidence>& summons,
-    std::map<Id, NativeActorEvidence>& ended)
+struct SummonSample : NativeActorEvidence {
+    std::optional<Time> remaining;
+};
+void CollectSummons(RE::Actor* holder, std::map<Id, SummonSample>& summons,
+    std::map<Id, SummonSample>& ended)
 {
     if (!SceneReady(holder)) return;
     auto* target = holder->AsMagicTarget();
@@ -1273,8 +1380,18 @@ void CollectSummons(RE::Actor* holder, std::map<Id, NativeActorEvidence>& summon
         if (!setting || setting->GetArchetype() != RE::EffectArchetypes::ArchetypeID::kSummonCreature) continue;
         const auto* effect = skyrim_cast<RE::SummonCreatureEffect*>(entry);
         if (!effect || effect->caster.get().get() != holder) continue;
-        if (const auto actor = effect->commandedActor.get(); actor && actor.get() != holder)
-            (dispelled ? ended : summons)[actor->GetFormID()].Observe(holder->GetFormID());
+        if (const auto actor = effect->commandedActor.get(); actor && actor.get() != holder) {
+            auto& sample = (dispelled ? ended : summons)[actor->GetFormID()];
+            const bool duplicate = sample.actor != 0;
+            sample.Observe(holder->GetFormID());
+            const auto duration = entry->duration, elapsed = entry->elapsedSeconds;
+            // Only a live timed effect with an exact commanded handle can predict
+            // expiry. A dispel flag by itself doesn't identify what ended it.
+            if (duplicate) sample.remaining.reset();
+            else if (duration > 0 && duration < 1.e9f && elapsed >= 0 && std::isfinite(elapsed) &&
+                !setting->data.flags.any(RE::EffectSetting::EffectSettingData::Flag::kNoDuration))
+                sample.remaining = static_cast<Time>(std::max(0.f, duration - elapsed) * 1000.0 + .5);
+        }
     }
 }
 
@@ -1284,6 +1401,10 @@ void Sample(Time time, const std::vector<Raw>& batch, bool full)
     if (!player) return;
     Json actors = Json::array(), edges = Json::array();
     std::set<Id> seen;
+    // A lookup at poll time can already return the next occupant. Defer it
+    // until we have consumed all pre-deletion records in this batch.
+    for (const auto& raw : batch)
+        if (raw.channel == Channel::formDeleted) seen.insert(raw.target);
     std::set<Id> holders;
     std::vector<Id> commanders;
     auto add = [&](RE::Actor* actor) {
@@ -1325,7 +1446,15 @@ void Sample(Time time, const std::vector<Raw>& batch, bool full)
                      &processes->middleLowActorHandles, &processes->lowActorHandles}) {
                 for (const auto& handle : *tier) {
                     if (auto actor = handle.get()) {
-                        if (Team(actor.get())) add(actor.get());
+                        if (Team(actor.get())) {
+                            add(actor.get());
+                            // TEMP PM-ROSTER-01. Remove after comparing a shout and a dismissal in field logs.
+                            static unsigned retainedSamples{};
+                            if (fieldProbeEnabled && retainedSamples < 24 && !actor->IsPlayerRef() && !actor->IsPlayerTeammate()) {
+                                ++retainedSamples;
+                                SKSE::log::info("[roster-faction] t={} actor={:08X} retained=1", time, actor->GetFormID());
+                            }
+                        }
                         if (tier == &processes->highActorHandles && SceneReady(actor.get())) {
                             const auto* process = actor->GetActorRuntimeData().currentProcess;
                             if (process && process->middleHigh && !process->middleHigh->commandedActors.empty())
@@ -1366,7 +1495,8 @@ void Sample(Time time, const std::vector<Raw>& batch, bool full)
     if (!full) for (const auto& [id, member] : meter.Roster()) holders.insert(member.RuntimeId());
     // Restrict additional scans to the existing 500 ms poll and actual opponents.
     // Never infer the summoner from proximity or simultaneous deaths.
-    std::map<Id, NativeActorEvidence> summons, ended, commands;
+    std::map<Id, SummonSample> summons, ended;
+    std::map<Id, NativeActorEvidence> commands;
     if (full && std::ranges::any_of(actors, [](const Json& row) {
             return row.contains("summoned") && row.value("owner", 0u) == 0;
         })) {
@@ -1396,10 +1526,13 @@ void Sample(Time time, const std::vector<Raw>& batch, bool full)
             row["command_owner"] = link->second.actor;
             if (link->second.conflict) row["summon_caster_conflict"] = true;
         }
-        if (const auto gone = ended.find(id); gone != ended.end() && !gone->second.conflict && it == summons.end())
+        if (const auto gone = ended.find(id); gone != ended.end() && !gone->second.conflict && it == summons.end()) {
             row["ended_caster"] = gone->second.actor;
+            if (gone->second.remaining) row["summon_remaining_ms"] = *gone->second.remaining;
+        }
         if (it == summons.end()) continue;
         row["summon_caster"] = it->second.actor;
+        if (it->second.remaining) row["summon_remaining_ms"] = *it->second.remaining;
         if (it->second.conflict) row["summon_caster_conflict"] = true;
     }
     Record({{"type", "sample"}, {"t", time}, {"actors", std::move(actors)},
@@ -1552,8 +1685,22 @@ Json Convert(const Raw& raw, const SourceHint* instance = nullptr)
             {"active_magnitude", raw.activeMagnitude}};
     }
     if (attribution.conflict) row["native_source_conflict"] = true;
+    if (raw.casterHandle && !raw.source && !sourceId && raw.effect && raw.av == AV::kHealth && delta < 0)
+        row["caster_handle"] = raw.casterHandle;
+    if (raw.av == AV::kHealth && delta > 0 && (raw.bleedoutBefore || raw.bleedoutAfter)) {
+        if (raw.nestedDamage) row["nested_damage"] = true;
+        row["bleedout_before"] = raw.bleedoutBefore;
+        row["bleedout_after"] = raw.bleedoutAfter;
+    }
     if (raw.absorb) row["absorb"] = true;
     if (raw.effectHolder && raw.effectHolder != raw.target) row["effect_holder"] = raw.effectHolder;
+    if (!rescue && raw.periodic && raw.channel == Channel::effect && raw.effect &&
+        raw.av == AV::kHealth && std::isfinite(raw.effectAge) && raw.effectAge >= 0 && raw.effectAge < 1.e9F) {
+        row["effect_age_ms"] = static_cast<Time>(raw.effectAge * 1000.0 + 0.5);
+        if (instance && instance->sequence) row["effect_generation"] = instance->sequence;
+        else if (!raw.instance && raw.effectSlot)
+            row["effect_generation"] = evidence.EffectGeneration(raw.effectSlot, raw.effectAge, raw.seq);
+    }
     if (raw.healthSource.other) row["other_health_write_source"] = raw.healthSource.other;
     if (instance && (!raw.source || attribution.conflict)) {
         row["instance_source"] = instance->source;
@@ -1753,7 +1900,13 @@ void FlushResourceProbe(Time time, bool boundary)
     if (boundary) resourceProbe.ClearSites();
 }
 
-void Drain(bool ending = false)
+unsigned PendingCapture(const std::vector<Raw>& batch)
+{
+    return static_cast<unsigned>(std::ranges::count_if(batch,
+        [](const Raw& raw) { return raw.channel != Channel::pause; }));
+}
+
+unsigned Drain(bool ending = false, bool sampleClocks = false)
 {
     // Drain runs under meterMutex on the game thread; keep its capacity between polls.
     captureGameThread.store(GetCurrentThreadId(), std::memory_order_relaxed);
@@ -1772,17 +1925,20 @@ void Drain(bool ending = false)
     const auto* playerCell = player ? player->GetParentCell() : nullptr;
     if (!playerCell) {
         if (lastArea && !ending) Record({{"type","boundary"},{"t",stamp},{"reason","area_change"}});
-        if (ending && !batch.empty()) Diagnostic(stamp, "session_end_batch_discarded", static_cast<unsigned>(batch.size()));
+        const auto discarded = PendingCapture(batch) + loss;
+        if (ending && discarded) Diagnostic(stamp, "session_end_batch_discarded", discarded);
         lastArea = 0;
         firstSample = true;
         lastSnapshot = 0;
         evidence.Clear();
         ClearMeleeWatches();
-        return;
+        return discarded;
     }
     const auto* world = player->GetWorldspace();
     const auto area = world ? world->GetFormID() : playerCell->GetFormID();
+    auto unprocessed = loss;
     if (lastArea && area != lastArea) {
+        unprocessed += PendingCapture(batch);
         if (!ending) Record({{"type", "boundary"}, {"t", stamp}, {"reason", "area_change"}});
         if (!batch.empty()) Diagnostic(stamp, "area_change_batch_discarded", static_cast<unsigned>(batch.size()));
         batch.clear();
@@ -1800,7 +1956,9 @@ void Drain(bool ending = false)
         firstSample = false;
     }
     auto* ui = RE::UI::GetSingleton();
-    const bool paused = !ui || ui->GameIsPaused();
+    const auto pause = ReadCombatPause(ui);
+    const bool paused = pause.Active();
+    const auto clockTicket = sampleClocks ? vmClockAudit.Read(time,ui,pause) : 0;
     if (meleeGamePaused != paused) {
         meleeGamePaused = paused;
         Diagnostic(stamp, "melee_pause_boundary");
@@ -1821,6 +1979,23 @@ void Drain(bool ending = false)
             evidence.Apply({raw.time, raw.seq, raw.source, raw.target, raw.effect, raw.sourceRef, raw.carrier});
     }
     for (const auto& raw : batch) {
+        if (raw.channel == Channel::pause) {
+            Record({{"type","clock"},{"t",raw.time},{"paused",raw.paused}});
+            continue;
+        }
+        if (raw.channel == Channel::formDeleted) {
+            // Preserve the association windows of every other combatant.
+            if (meter.KnowsActor(raw.target)) {
+                evidence.Forget(raw.target);
+                Record({{"type","form_deleted"},{"t",raw.time},{"target",raw.target}});
+                if (auto* actor = RE::TESForm::LookupByID<RE::Actor>(raw.target); SceneReady(actor)) {
+                    auto owner = actor->GetCommandingActor();
+                    Record({{"type","sample"},{"t",raw.time},{"partial",true},
+                        {"actors",Json::array({Describe(actor, owner.get())})},{"engaged",Json::array()}});
+                }
+            }
+            continue;
+        }
         if (raw.channel == Channel::scriptResource || raw.channel == Channel::scriptSplatter || raw.channel == Channel::externalResource) {
             RecordFollowerHint(raw);
             continue;
@@ -1940,11 +2115,14 @@ void Drain(bool ending = false)
         Record(std::move(settlement));
     }
     SnapshotResources(time);
-    Record({{"type", "clock"}, {"t", time}});
+    Json clockRow{{"type","clock"},{"t",time},{"paused",paused}};
+    if (clockTicket) clockRow["_vm_clock"]=clockTicket;
+    Record(std::move(clockRow));
     followerEvidence.Flush(time, Emit, loss != 0, loss == 0);
     if (loss) followerEvidence.Clear();
     if (Capturing()) RefreshMeleeWatches(fullSample);
     if (resourceProbeEnabled) FlushResourceProbe(time);
+    return unprocessed;
 }
 
 void LogFinishedFights()
@@ -1973,15 +2151,21 @@ void LogFinishedFights()
         SKSE::log::info("[meter-fight] id={} reason={} duration_ms={} members={} enemies={} swings={} contacts={} "
             "damage={:.2f} taken={:.2f} healing={:.2f} received={:.2f} unknown_enemy={:.2f} disputed={:.2f} "
             "session_dropped={} session_detail_limit={} session_gaps={} session_invalid_time={} "
-            "session_dynamic_reused={} session_summon_unconfirmed={} session_summon_owner_down={} session_summon_dispelled={}",
+            "session_dynamic_reused={} session_summon_unconfirmed={} session_summon_owner_down={} session_summon_dispelled={} session_summon_near_expiry={}",
             fight.id, fight.reason, fight.end - fight.start, fight.members.size(), fight.enemies.size(), swings, contacts,
             damage, taken, healed, received, unknownEnemy, fight.disputedDamage,
             count("capture_queue_full"), count("detail_limit"), count("reconciliation_gap"), count("invalid_timestamp"),
-            count("dynamic_ref_reused"), count("summon_zero_unconfirmed"), count("summon_owner_down"), count("summon_effect_dispelled"));
+            count("dynamic_ref_reused"), count("summon_zero_unconfirmed"), count("summon_owner_down"), count("summon_effect_dispelled"),
+            count("summon_near_expiry"));
         if (fight.zeroSeen)
             SKSE::log::info("[meter-summon] fight={} seen={} outside_party={} in_scope={} in_detail={} outside_samples={}",
                 fight.id, fight.zeroSeen, fight.zeroOutside, fight.zeroSeen - fight.zeroOutside, fight.zeroDetailed,
                 Json(fight.excludedZeros).dump());
+        SKSE::log::info("[meter-evidence] fight={} cumulative pause={}/{} external_health={} caster_handle={} "
+            "bleedout_exit={} bleedout_unconfirmed={} deleted={} unmatched_weapon_hint={}",
+            fight.id, count("pause_begin"), count("pause_end"), count("enemy_external_health"),
+            count("summon_caster_handle"), count("bleedout_exit"), count("bleedout_unconfirmed"),
+            count("dynamic_ref_deleted"), count("unmatched_weapon_hint"));
         lastReported = fight.id;
     }
 }
@@ -2006,14 +2190,27 @@ void RefreshHudVisibility()
         [ui](std::string_view name) { return ui->IsMenuOpen(name); }), std::memory_order_release);
 }
 
+void CALLBACK QueuePoll(PTP_CALLBACK_INSTANCE, void*, PTP_TIMER);
+void BindDesktopExit(RE::UI& ui);
+
 struct HudMenuEvents final : RE::BSTEventSink<RE::MenuOpenCloseEvent> {
     RE::BSEventNotifyControl ProcessEvent(const RE::MenuOpenCloseEvent* event,
         RE::BSTEventSource<RE::MenuOpenCloseEvent>*) override
     {
-        if (event && event->opening && tracking.load(std::memory_order_acquire)) {
+        if (event && Capturing()) {
             const std::string_view name{event->menuName.c_str()};
-            if (name == "Main Menu") returnedToTitle.store(true);
-            if (name == "Journal Menu" || name == "Console" || name == "MessageBoxMenu") menuCheckpoint.store(true);
+            if (auto* ui = RE::UI::GetSingleton()) {
+                Push(Raw{.paused = ReadCombatPause(ui).Active(), .channel = Channel::pause});
+                if (event->opening && name == "Journal Menu" && archive) BindDesktopExit(*ui);
+            }
+            const bool title = event->opening && name == "Main Menu";
+            if (title) returnedToTitle.store(true);
+            if (title || name == "Journal Menu" || name == "Console" || name == "MessageBoxMenu") {
+                menuCheckpoint.store(true);
+                // Wake the existing single-flight game task on both edges. A
+                // confirmed quit needn't wait for the next 120 ms timer tick.
+                QueuePoll(nullptr, nullptr, nullptr);
+            }
         }
         if (event && event->opening && IsHudBlockingMenu(event->menuName.c_str())) {
             nativeMenuOpen.store(true, std::memory_order_release);
@@ -2075,7 +2272,7 @@ void DrawMenuFrame() noexcept
     try {
         std::unique_lock guard(meterMutex, std::try_to_lock);
         if (!guard.owns_lock()) return;
-        if constexpr (settings) DrawSettings();
+        if constexpr (settings) DrawSettings(meter);
         else DrawHistory(meter, captureSeats);
     } catch (const std::exception& e) {
         static std::atomic_bool reported{};
@@ -2099,6 +2296,77 @@ void RegisterMenu()
     if (hudReady) RefreshHudVisibility();
 }
 
+// Caller owns meterMutex. A normal menu quit may be the last callback before
+// SKSE stops dispatching tasks. Never use the DLL detach path for I/O.
+void EndSession(const char* via, bool gameThread)
+{
+    if (!tracking.exchange(false)) return;
+    if (pollTimer) SetThreadpoolTimer(pollTimer, nullptr, 0, 0);
+    const auto started = Now();
+    unsigned unprocessed{};
+    if (gameThread) {
+        unprocessed = Drain(true);
+        ClearMeleeWatches();
+        Record({{"type","boundary"},{"t",Now()},{"reason","session_ended"}});
+    } else {
+        // A UI thread can be holding the game thread at a render barrier.
+        // Only finish already normalized events here. No actor or UI access.
+        {
+            std::scoped_lock guard(queueMutex);
+            unprocessed = PendingCapture(queue) + dropped;
+        }
+        followerEvidence.Flush(started, [](Json& row) {
+            row.erase("_probe_caller");
+            row.erase("_vm_clock");
+            meter.Ingest(std::move(row));
+        }, true, !unprocessed);
+        followerEvidence.Clear();
+        meter.Ingest({{"type","boundary"},{"t",started},{"reason","session_ended"}});
+    }
+    LogFinishedFights();
+    const auto id = meter.History().empty() ? 0u : meter.History().back().id;
+    const bool committed = archive && archive->CommitFinal(meter, Now(), StorageLimits());
+    SKSE::log::info("[archive-end] flushed={} via={} fight={} game_thread={} unprocessed={} committed={} ms={}",
+        committed && !unprocessed, via, id, gameThread, unprocessed, committed, Now() - started);
+    if (desktopRequested.load()) {
+        {
+            std::scoped_lock guard(exitMutex);
+            desktopCommitted = true;
+        }
+        exitFinished.notify_all();
+    }
+}
+
+void JournalDesktopExit(const RE::FxDelegateArgs& args)
+{
+    auto* original = originalDesktop.load();
+    try {
+        if (Capturing() && !desktopRequested.exchange(true)) {
+            const bool gameThread = GetCurrentThreadId() == captureGameThread.load(std::memory_order_relaxed);
+            if (!gameThread) {
+                // Prefer a full game-thread drain. A blocked task must not
+                // prevent returning to the menu's original exit function.
+                QueuePoll(nullptr, nullptr, nullptr);
+                std::unique_lock lock(exitMutex);
+                exitFinished.wait_for(lock, std::chrono::milliseconds(160), [] { return desktopCommitted; });
+            }
+            std::unique_lock guard(meterMutex, std::defer_lock);
+            if (gameThread ? guard.try_lock() : guard.try_lock_for(std::chrono::milliseconds(150))) {
+                if (tracking) EndSession("journal", gameThread);
+            } else if (!tracking) {
+                std::unique_lock lock(exitMutex);
+                exitFinished.wait_for(lock, std::chrono::seconds(2), [] { return desktopCommitted; });
+            } else {
+                SKSE::log::warn("[archive-quit] busy; polling fallback");
+            }
+        }
+    } catch (...) {
+        // The game's quit callback must still run, even if the archive failed.
+        try { SKSE::log::error("[archive-quit] finalization failed"); } catch (...) {}
+    }
+    original(args);
+}
+
 void CALLBACK QueuePoll(PTP_CALLBACK_INSTANCE, void*, PTP_TIMER)
 {
     if (!tracking.load(std::memory_order_acquire) || taskPending.exchange(true)) return;
@@ -2110,22 +2378,23 @@ void CALLBACK QueuePoll(PTP_CALLBACK_INSTANCE, void*, PTP_TIMER)
             if (captureReady) {
                 meter.SetDetailLimit(StorageLimits().detailed ? 20000 : 0);
                 auto* main = RE::Main::GetSingleton();
-                const bool ending = returnedToTitle.exchange(false) || (main && main->GetRuntimeData().quitGame);
-                if (ending) tracking.store(false, std::memory_order_release);
-                Drain(ending);
-                if (ending) {
-                    SetThreadpoolTimer(pollTimer, nullptr, 0, 0);
-                    ClearMeleeWatches();
-                    Record({{"type", "boundary"}, {"t", Now()}, {"reason", "session_ended"}});
-                    if (archive) {
-                        archive->WaitUntilIdle();
-                        CollectArchive(true);
-                        const bool flushed = archive->WaitUntilIdle() && !archive->Failed();
-                        SKSE::log::info("[archive-end] flushed={}", flushed);
-                    }
+                const bool title = returnedToTitle.exchange(false);
+                const bool requestedDesktop = desktopRequested.load();
+                if (title || requestedDesktop || (main && main->GetRuntimeData().quitGame)) {
+                    EndSession(title ? "title" : requestedDesktop ? "journal_task" : "poll", true);
                     return;
                 }
-                CollectArchive(menuCheckpoint.exchange(false));
+                Drain(false,vmClockAudit.enabled);
+                // On opening a menu the newest events can still be inside the
+                // matching window. Checkpoint again after the window has drained,
+                // before a normal quit can pre-empt the two-second interval.
+                static Time followup{};
+                const auto wall = Now();
+                const bool requested = menuCheckpoint.exchange(false);
+                const bool due = followup && wall >= followup;
+                if (due) followup = 0;
+                if (requested && meter.Current()) followup = wall + WeaponEvidence::horizon + 1;
+                CollectArchive(requested || due);
             }
             if (hudReady) {
                 RefreshHudVisibility();
@@ -2187,6 +2456,30 @@ bool ImagePage(std::uintptr_t address, std::uintptr_t base, std::size_t size, DW
 
 constexpr DWORD executablePage = PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
 constexpr DWORD readablePage = executablePage | PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY;
+
+void BindDesktopExit(RE::UI& ui)
+{
+    const auto menu = ui.GetMenu("Journal Menu");
+    auto* delegate = menu ? menu->fxDelegate.get() : nullptr;
+    const char* name = "QuitToDesktop";
+    auto* entry = delegate ? delegate->callbacks.GetAlt(name) : nullptr;
+    const auto base = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
+    const bool installed = entry && BindJournalExit(entry->callback, &JournalDesktopExit, originalDesktop,
+        [base](auto callback) {
+            const auto address = reinterpret_cast<std::uintptr_t>(callback);
+            if (!ImagePage(address, base, 12, executablePage)) return false;
+            const auto owner = QuitFlagOwner({reinterpret_cast<const std::uint8_t*>(address), 12}, address);
+            if (!owner || owner % alignof(void*) || !ImagePage(owner, base, sizeof(void*), readablePage)) return false;
+            auto* main = RE::Main::GetSingleton();
+            return main && *reinterpret_cast<RE::Main* const*>(owner) == main &&
+                reinterpret_cast<std::uintptr_t>(&main->GetRuntimeData().quitGame) ==
+                    reinterpret_cast<std::uintptr_t>(main) + 0x10;
+        });
+    static std::atomic_int previous{-1};
+    const int status = installed ? 1 : entry ? 2 : 0;
+    if (previous.exchange(status) != status)
+        SKSE::log::info("[archive-quit] journal={}", installed ? "armed" : entry ? "foreign_or_unverified" : "unavailable");
+}
 
 // Compatibility evidence is emitted once during installation. Combat threads never format it.
 std::string CodeWindow(std::uintptr_t base, std::uintptr_t rva, std::size_t length)
@@ -2984,6 +3277,7 @@ unsigned InstallCapture()
             extraResourceCallers.spellAbsorption != 0, extraResourceCallers.sprint != 0, extraResourceCallers.attack != 0, extraResourceCallers.block != 0);
         if (auto* events = RE::ScriptEventSourceHolder::GetSingleton()) {
             events->AddEventSink<RE::TESDeathEvent>(&deathEvents);
+            events->AddEventSink<RE::TESFormDeleteEvent>(&deletedForms);
             events->AddEventSink<RE::TESHitEvent>(&hitEvents);
             events->AddEventSink<RE::TESMagicEffectApplyEvent>(&effectApplications);
             events->AddEventSink<RE::TESActiveEffectApplyRemoveEvent>(&effectLifetimes);
@@ -3091,6 +3385,11 @@ void Message(SKSE::MessagingInterface::Message* message)
         hudSnapshot.store(std::make_shared<const HudSnapshot>(CaptureHudSnapshot(meter, captureSeats, healthWriteReady)),
             std::memory_order_release);
         returnedToTitle.store(false);
+        desktopRequested.store(false);
+        {
+            std::scoped_lock lock(exitMutex);
+            desktopCommitted = false;
+        }
         menuCheckpoint.store(false);
         tracking.store(true, std::memory_order_release);
         if (!StartPolling()) tracking.store(false, std::memory_order_release);
@@ -3101,10 +3400,12 @@ void Message(SKSE::MessagingInterface::Message* message)
 }
 }
 
+constexpr REL::Version meterPluginVersion{PARTY_METER_VERSION};
+
 SKSE_PLUGIN_VERSION = [] {
     SKSE::PluginVersionData metadata{};
     metadata.PluginName("SkyrimPartyMeter");
-    metadata.PluginVersion(REL::Version{1, 0, 0, 0});
+    metadata.PluginVersion(meterPluginVersion);
     // The loader skips CompatibleVersions when a version-independence flag
     // is set. This plugin audits specific executables on both sides of 1.6.629.
     metadata.versionIndependenceEx = 0;
@@ -3116,7 +3417,7 @@ SKSE_PLUGIN_QUERY(const SKSE::QueryInterface* skse, SKSE::PluginInfo* info)
 {
     info->infoVersion = SKSE::PluginInfo::kVersion;
     info->name = "SkyrimPartyMeter";
-    info->version = 1;
+    info->version = meterPluginVersion.pack();
     return !skse->IsEditor() && AuditFor(skse->RuntimeVersion());
 }
 
@@ -3143,7 +3444,7 @@ SKSE_PLUGIN_LOAD(const SKSE::LoadInterface* skse)
         spdlog::set_default_logger(std::make_shared<spdlog::logger>("SkyrimPartyMeter", file));
         spdlog::flush_on(spdlog::level::info);
     }
-    SKSE::log::info("[compat-runtime] meter=1.0.0 runtime={} skse_packed={:#x}", runtime.string("."), skse->SKSEVersion());
+    SKSE::log::info("[compat-runtime] meter={} runtime={} skse_packed={:#x}", PARTY_METER_BUILD_LABEL, runtime.string("."), skse->SKSEVersion());
     compatibilitySamples = runtime.minor() == 5 || runtime.minor() == 6;
     const auto addressLibraryName = (runtime >= REL::Version{1, 6, 0, 0} ? "versionlib-" : "version-") +
         runtime.string() + ".bin";
@@ -3152,6 +3453,10 @@ SKSE_PLUGIN_LOAD(const SKSE::LoadInterface* skse)
         SKSE::log::error("{}", Locales().Format("log.capture.address_library_missing", {addressLibraryName}));
         return false;
     }
+    fieldProbeEnabled = dir && std::filesystem::is_regular_file(
+        executableFolder / L"Data/SKSE/Plugins/SkyrimPartyMeter/FieldProbe.enabled", error);
+    if (fieldProbeEnabled) vmClockAudit.Configure(runtime);
+    if (fieldProbeEnabled) SKSE::log::info("[field-gap] enabled limit={} max_interval_ms=2000",HealthGapProbe::limit);
     resourceProbeEnabled = dir && std::filesystem::is_regular_file(
         executableFolder / L"Data/SKSE/Plugins/SkyrimPartyMeter/ResourceWriteProbe.enabled", error);
     externalResourceFile = executableFolder / L"Data/SKSE/Plugins/SkyrimPartyMeter/resource-write-sources.json";

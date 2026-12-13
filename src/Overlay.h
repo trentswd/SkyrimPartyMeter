@@ -15,6 +15,6 @@ ArchiveLimits StorageLimits();
 void AdvanceJournalHistory();
 void CancelOverlayInput();
 bool DrawOverlay(const HudSnapshot& snapshot, bool nativeMenuOpen);
-void DrawSettings();
+void DrawSettings(const Meter& live);
 void DrawHistory(const Meter& meter, unsigned activeSeats);
 }

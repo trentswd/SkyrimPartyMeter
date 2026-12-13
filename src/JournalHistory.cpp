@@ -141,11 +141,13 @@ void JournalHistory::SetArchiveDetail(unsigned encounter, ArchivedDetail detail)
     if (!meter || archiveSession.empty()) return;
     if (auto* previous = meter->SavedEncounter(openedDetail)) {
         previous->events = std::vector<Json>{};
+        previous->layers.clear();
         previous->reconciliation = std::vector<Json>{};
         previous->meleeDetails = std::vector<Json>{};
     }
     if (auto* selected = meter->SavedEncounter(encounter)) {
         selected->events = std::move(detail.events);
+        selected->layers = std::move(detail.layers);
         selected->reconciliation = std::move(detail.reconciliation);
         selected->meleeDetails = std::move(detail.melee);
         openedDetail = encounter;

@@ -175,6 +175,25 @@ bool FollowerEvidence::Push(Json record)
         (!stamp->is_number_unsigned() && stamp->get<std::int64_t>() < 0)) return false;
     const auto time = stamp->get<Time>();
     const auto& type = record.at("type");
+    if (type == "form_deleted") {
+        const auto id = record.at("target").get<Id>();
+        // A new occupant may use the same runtime ID within this very batch.
+        // Keep the old rows in FIFO order, but close their inference windows.
+        for (auto& item : pending) {
+            auto& row = item.row;
+            if (item.passive || (row.value("source", 0u) != id && row.value("target", 0u) != id)) continue;
+            if (row.value("hit_binding", std::string{}) == "native_write") weapons.Resolve(row);
+            else { row.erase("application_candidate"); row.erase("weapon_candidate"); }
+            if (row.value("kind", std::string{}) == "script_resource") row["match_status"] = "lifetime_ended";
+            item.passive = true;
+        }
+        applications.Forget(id);
+        weapons.Forget(id);
+        std::erase_if(changes, [id](const auto& c){ return c.source == id || c.engineSource == id || c.value.target == id; });
+        std::erase_if(hints, [id](const auto& h){ return h.source == id || h.value.target == id; });
+        std::erase_if(launches, [id](const auto& l){ return l.source == id || l.launcher == id; });
+        scriptLaunchers.erase(id);
+    }
     // A confirmed native regeneration tick cannot be a weapon or script candidate.
     // Keep it in FIFO order so later observations cannot overtake it.
     const auto cause = record.value("cause", std::string{});

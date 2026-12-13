@@ -10,6 +10,8 @@ struct HudSnapshot {
     std::shared_ptr<const Encounter> waiting;
     unsigned activeSeats{};
     bool nativeHealthWrite{};
+    Time lastHostile{};
+    bool engaged{};
 };
 
 // Only reuse immutable, out-of-combat views. The published waiting list also
@@ -47,6 +49,8 @@ inline HudSnapshot CaptureHudSnapshot(const Meter& meter, unsigned activeSeats, 
         return summary;
     };
     HudSnapshot snapshot;
+    snapshot.lastHostile = meter.LastHostile();
+    snapshot.engaged = meter.HudEngaged();
     snapshot.activeSeats = activeSeats;
     snapshot.nativeHealthWrite = nativeHealthWrite;
     if (meter.Current()) snapshot.current = std::make_shared<const Encounter>(summarize(*meter.Current()));

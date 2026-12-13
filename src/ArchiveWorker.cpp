@@ -6,6 +6,14 @@ namespace party {
 ArchiveWorker::ArchiveWorker(std::filesystem::path database, std::string session) :
     database(std::move(database)), session(std::move(session)) {}
 
+ArchiveWorker::~ArchiveWorker()
+{
+    if (work) {
+        WaitForThreadpoolWorkCallbacks(work, FALSE);
+        CloseThreadpoolWork(work);
+    }
+}
+
 ArchiveWorker* ArchiveWorker::Start(std::filesystem::path database, std::string session)
 {
     auto writer = std::unique_ptr<ArchiveWorker>(new ArchiveWorker(std::move(database), std::move(session)));
@@ -46,6 +54,7 @@ void ArchiveWorker::Collect(Meter& meter, Time now, ArchiveLimits limits, bool f
             detail.events.assign(fight.events.begin() + events, fight.events.end());
             detail.reconciliation.assign(fight.reconciliation.begin() + reconciliation, fight.reconciliation.end());
             detail.melee = fight.meleeDetails;
+            if (!fight.reason.empty()) detail.layers = fight.layers;
         }
         auto summary = fight.Report(false);
         if (fight.reason.empty()) {
@@ -62,6 +71,7 @@ void ArchiveWorker::Collect(Meter& meter, Time now, ArchiveLimits limits, bool f
         auto* fight = meter.SavedEncounter(saved.id);
         if (!checkpoint(*fight)) return;
         std::vector<Json>().swap(fight->events);
+        fight->layers.clear();
         std::vector<Json>().swap(fight->reconciliation);
         lastFinished = saved.id;
     }
@@ -93,6 +103,16 @@ bool ArchiveWorker::WaitUntilIdle()
     return idle.wait_for(lock, std::chrono::seconds(2), [&] { return !scheduled; });
 }
 
+bool ArchiveWorker::CommitFinal(Meter& meter, Time now, ArchiveLimits limits)
+{
+    // The boundary must have drained the matching window before we enqueue.
+    // All queued checkpoints and the final write share the same FIFO.
+    if (meter.Current()) return false;
+    const auto expected = meter.History().empty() ? 0u : meter.History().back().id;
+    Collect(meter, now, limits, true);
+    return WaitUntilIdle() && !Failed() && committedFight.load() >= expected;
+}
+
 void ArchiveWorker::Write() noexcept
 {
     std::optional<BattleArchive> archive;
@@ -119,6 +139,7 @@ void ArchiveWorker::Write() noexcept
                 } else {
                     archive->Save(session, job.date, job.summary, job.detail, job.part);
                     const auto id = job.summary.at("id").get<unsigned>();
+                    if (job.summary.at("reason") != "checkpoint") committedFight.store(id);
                     const bool detail = !job.detail.events.empty() || !job.detail.reconciliation.empty() || !job.detail.melee.empty();
                     // Additional chunks of an existing fight do not consume more retention slots.
                     if (id != prunedFight || (detail && !prunedWithDetail) || job.summary.at("reason") != "checkpoint") {
