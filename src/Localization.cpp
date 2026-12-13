@@ -1,5 +1,6 @@
 #include "Localization.h"
 #include "LocaleData.h"
+#include "ResourceWriteSource.h"
 
 #include <algorithm>
 #include <charconv>
@@ -27,6 +28,11 @@ const Json& English()
 {
     static const auto english = Json::parse(englishText);
     return english;
+}
+
+char FoldModuleChar(char c)
+{
+    return c >= 'A' && c <= 'Z' ? static_cast<char>(c + ('a' - 'A')) : c;
 }
 
 bool ValidId(std::string_view id)
@@ -106,9 +112,13 @@ bool Catalog::Register(const Json& document, const std::filesystem::path& filena
         name.find("##") != std::string::npos || std::ranges::any_of(name, [](unsigned char byte) { return byte < 32; })) return false;
     const auto& reference = English().at("strings");
     for (const auto& [key, value] : document["strings"].items()) {
-        if (!reference.contains(key) || !value.is_string()) return false;
+        if (!value.is_string()) return false;
         const auto& text = value.get_ref<const std::string&>();
-        if (text.empty() || text.size() > 1024 || text.find('\0') != std::string::npos ||
+        if (IsResourceLabel(key)) {
+            if (!ValidResourceLabel(text)) return false;
+            continue;
+        }
+        if (!reference.contains(key) || text.empty() || text.size() > 1024 || text.find('\0') != std::string::npos ||
             Placeholders(text) != Placeholders(reference.at(key).get_ref<const std::string&>())) return false;
     }
     auto& pack = packs[id];
@@ -126,7 +136,28 @@ void Catalog::Configure(std::string_view preferred, std::filesystem::path catalo
     Register(English());
     static const auto chinese = Json::parse(chineseText);
     Register(chinese);
+    moduleKeys.clear();
+    const auto loadMappings = [&](const Json& names) {
+        if (!names.is_object() || names.size() > 512) return;
+        std::map<std::string, std::string> accepted;
+        for (const auto& [module, label] : names.items()) {
+            if (!ValidModuleFilename(module) || !label.is_string()) continue;
+            auto key = module;
+            std::ranges::transform(key, key.begin(), FoldModuleChar);
+            const auto& id = label.get_ref<const std::string&>();
+            if (!ValidResourceKey(id, "resource.module.")) continue;
+            auto [it, unique] = accepted.emplace(key, id);
+            if (!unique) it->second.clear();
+        }
+        for (auto& [module, id] : accepted)
+            if (!id.empty()) moduleKeys.insert_or_assign(module, ModuleLabel{std::move(id), {}});
+    };
+    static const auto defaults = Json::parse(moduleKeyText);
+    moduleKeys.reserve(defaults.size());
+    loadMappings(defaults);
     if (!catalogFolder.empty()) {
+        const auto overrides = Read(catalogFolder.parent_path() / "resource-modules.json");
+        if (overrides != defaults) loadMappings(overrides);
         std::error_code error;
         std::filesystem::directory_iterator it(catalogFolder, std::filesystem::directory_options::skip_permission_denied, error);
         for (const std::filesystem::directory_iterator stop; !error && it != stop; it.increment(error)) {
@@ -157,6 +188,7 @@ void Catalog::Load(std::string_view nextLanguage)
     language = Has(nextLanguage) ? nextLanguage : std::string_view{"en"};
     entries = packs.at("en").strings;
     if (language != "en") entries.update(packs.at(language).strings);
+    for (auto& [module, label] : moduleKeys) label.name = Get(label.key);
 }
 
 bool Catalog::Select(std::string_view nextLanguage)
@@ -175,6 +207,36 @@ bool Catalog::Select(std::string_view nextLanguage)
     if (!stream) return false;
     std::filesystem::rename(staged, settings, error);
     return !error;
+}
+
+const Catalog::ModuleLabel* Catalog::FindModule(std::string_view module) const
+{
+    if (module.size() <= 4 || module.size() > maxModuleBytes) return nullptr;
+    // Lookups on the resource page never allocate a temporary lowercase string.
+    char folded[maxModuleBytes];
+    std::ranges::transform(module, folded, FoldModuleChar);
+    const auto it = moduleKeys.find(std::string_view{folded, module.size()});
+    return it == moduleKeys.end() ? nullptr : &it->second;
+}
+
+std::string_view Catalog::ModuleLabelKey(std::string_view module) const
+{
+    const auto* label = FindModule(module);
+    return label ? std::string_view{label->key} : std::string_view{};
+}
+
+std::string Catalog::ModuleName(std::string_view module) const
+{
+    const auto* label = FindModule(module);
+    return label && !label->name.empty() ? label->name : std::string(module);
+}
+
+std::string Catalog::WriterLabel(std::string_view module, std::string_view method) const
+{
+    const auto name = ModuleName(module);
+    if (method.empty()) return name;
+    const auto& reason = Get(method);
+    return reason.empty() ? name : Format("hud.resource.method", {name, reason});
 }
 
 const std::string& Catalog::Get(std::string_view key) const
@@ -215,6 +277,13 @@ std::string Catalog::ResolveAt(const Json& label, std::string_view fallback, uns
     std::vector<std::string> strings;
     strings.reserve(args->size());
     for (const auto& arg : *args) strings.push_back(ResolveAt(arg, {}, depth + 1));
+    // Some effects already include the complete spell name. Require a word
+    // separator, so distinct names with a common prefix stay distinct.
+    if (*key == "combat.skill.spell_effect" && strings.size() == 2 && !strings[0].empty() &&
+        strings[1].starts_with(strings[0])) {
+        const auto rest = std::string_view(strings[1]).substr(strings[0].size());
+        if (rest.empty() || rest.starts_with(" · ") || rest.starts_with(" - ")) return strings[1];
+    }
     std::vector<std::string_view> views(strings.begin(), strings.end());
     return Substitute(pattern, views);
 }

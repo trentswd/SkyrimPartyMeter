@@ -1,10 +1,12 @@
 cmake_minimum_required(VERSION 3.26)
-project(SkyrimPartyMeter VERSION 0.5.0 LANGUAGES CXX ASM_MASM)
+project(SkyrimPartyMeter VERSION 1.0.0 LANGUAGES CXX ASM_MASM)
 
 set(PARTY_METER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}")
 include(cmake/Locales.cmake)
 find_package(nlohmann_json 3.11 CONFIG REQUIRED)
 find_package(ZLIB REQUIRED)
+find_package(spdlog CONFIG REQUIRED)
+find_package(directxtk CONFIG REQUIRED)
 
 set(ENABLE_SKYRIM_VR OFF CACHE BOOL "")
 set(FETCHCONTENT_SOURCE_DIR_HDE64 "${CMAKE_CURRENT_SOURCE_DIR}/third_party/MinHook")
@@ -32,8 +34,15 @@ add_library(SkyrimPartyMeter SHARED
     $<TARGET_OBJECTS:PartyPhysicalContact>
 )
 target_compile_definitions(SkyrimPartyMeter PRIVATE PARTY_PHYSICAL_ENTRY WIN32_LEAN_AND_MEAN NOMINMAX)
-target_link_libraries(SkyrimPartyMeter PRIVATE Meter CommonLibSSE user32)
+# Use the same public headers and compiler settings as the tested plugin.
+# Build CommonLib with its own flags and link its static archive.
+target_include_directories(SkyrimPartyMeter PRIVATE third_party/CommonLibSSE-NG/include)
+target_compile_definitions(SkyrimPartyMeter PRIVATE ENABLE_SKYRIM_SE ENABLE_SKYRIM_AE)
+target_compile_options(SkyrimPartyMeter PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:/Zc:preprocessor;/bigobj>")
+target_link_libraries(SkyrimPartyMeter PRIVATE Meter "$<LINK_ONLY:CommonLibSSE>" user32
+    spdlog::spdlog Microsoft::DirectXTK advapi32 bcrypt d3d11 d3dcompiler dbghelp dxgi ole32 version)
 
 install(TARGETS SkyrimPartyMeter RUNTIME DESTINATION SKSE/Plugins)
+install(FILES src/resource-modules.json DESTINATION SKSE/Plugins/SkyrimPartyMeter)
 install(FILES locales/en.json locales/zh.json DESTINATION SKSE/Plugins/SkyrimPartyMeter/locales)
 install(FILES COPYING EXCEPTIONS.md CREDITS.txt DESTINATION licenses)

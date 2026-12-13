@@ -5,12 +5,29 @@
 
 namespace party {
 struct HudSnapshot {
-    std::optional<Encounter> current;
+    std::shared_ptr<const Encounter> current;
     std::shared_ptr<const Encounter> previous;
-    Encounter waiting;
+    std::shared_ptr<const Encounter> waiting;
     unsigned activeSeats{};
     bool nativeHealthWrite{};
 };
+
+// Only reuse immutable, out-of-combat views. The published waiting list also
+// gives the render thread a stable owner for its formatted ranking rows.
+inline bool ReuseIdleHud(const Meter& meter, const HudSnapshot& old, unsigned seats, bool healthWrite)
+{
+    if (meter.Current() || old.current || seats != old.activeSeats || healthWrite != old.nativeHealthWrite)
+        return false;
+    if (!meter.History().empty())
+        return old.previous && old.previous->id == meter.History().back().id;
+    if (old.previous || !old.waiting || old.waiting->members.size() != meter.Roster().size()) return false;
+    auto row = old.waiting->members.begin();
+    for (const auto& [id, actor] : meter.Roster()) {
+        if (row->first != id || row->second.actor != actor) return false;
+        ++row;
+    }
+    return true;
+}
 
 inline HudSnapshot CaptureHudSnapshot(const Meter& meter, unsigned activeSeats, bool nativeHealthWrite,
     const HudSnapshot* published = nullptr)
@@ -22,8 +39,9 @@ inline HudSnapshot CaptureHudSnapshot(const Meter& meter, unsigned activeSeats, 
         for (const auto& [id,m] : fight.members) {
             summary.members.emplace(id,Member{.actor=m.actor,.damage=m.damage,.taken=m.taken,.healing=m.healing,
                 .received=m.received,.overkill=m.overkill,.overheal=m.overheal,.friendly=m.friendly,
-                .unknownLoss=m.unknownLoss,.unknownGain=m.unknownGain,.skills=m.skills,.resources=m.resources,
-                .unknownWriters=m.unknownWriters,.contacts=m.contacts,.critical=m.critical,.blocked=m.blocked,.sneak=m.sneak,
+                .selfDamage=m.selfDamage,.unknownLoss=m.unknownLoss,.unknownGain=m.unknownGain,.skills=m.skills,.resources=m.resources,
+                .unknownWriters=m.unknownWriters,.verifiedWriters=m.verifiedWriters,.writerMethods=m.writerMethods,
+                .contacts=m.contacts,.critical=m.critical,.blocked=m.blocked,.sneak=m.sneak,
                 .melee=m.melee,.activeSeconds=m.activeSeconds,.peakSecond=m.peakSecond});
         }
         return summary;
@@ -31,14 +49,16 @@ inline HudSnapshot CaptureHudSnapshot(const Meter& meter, unsigned activeSeats, 
     HudSnapshot snapshot;
     snapshot.activeSeats = activeSeats;
     snapshot.nativeHealthWrite = nativeHealthWrite;
-    if (meter.Current()) snapshot.current = summarize(*meter.Current());
+    if (meter.Current()) snapshot.current = std::make_shared<const Encounter>(summarize(*meter.Current()));
     if (!meter.History().empty()) {
         const auto& last = meter.History().back();
         snapshot.previous = published && published->previous && published->previous->id == last.id
             ? published->previous : std::make_shared<const Encounter>(summarize(last));
     }
     if (!snapshot.current && !snapshot.previous) {
-        for (const auto& [id, actor] : meter.Roster()) snapshot.waiting.members.emplace(id, Member{.actor = actor});
+        auto waiting = std::make_shared<Encounter>();
+        for (const auto& [id, actor] : meter.Roster()) waiting->members.emplace(id, Member{.actor = actor});
+        snapshot.waiting = std::move(waiting);
     }
     return snapshot;
 }

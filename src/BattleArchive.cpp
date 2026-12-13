@@ -59,11 +59,15 @@ const char* ColumnText(sqlite3_stmt* stmt, int index)
     return reinterpret_cast<const char*>(value);
 }
 
-std::vector<const Json*> CompactRegeneration(const std::vector<Json>& events, std::deque<Json>& batches)
+std::vector<const Json*> CompactRegeneration(const std::vector<Json>& events, std::deque<Json>& batches, Time end)
 {
     std::vector<const Json*> ordered;
     ordered.reserve(events.size());
-    std::map<std::pair<Id, std::string>, Json*> previous;
+    struct Run {
+        std::size_t index;
+        Json* combined;
+    };
+    std::map<std::pair<Id, std::string>, Run> previous;
     for (const auto& event : events) {
         const auto av = event.value("av", std::string{});
         if (event.value("type", std::string{}) != "settlement" || (av != "magicka" && av != "stamina")) {
@@ -81,12 +85,23 @@ std::vector<const Json*> CompactRegeneration(const std::vector<Json>& events, st
             continue;
         }
         const auto time = event.at("t").get<Time>();
-        auto& batch = previous[key];
-        if (!batch || batch->at("t").get<Time>() / 1000 != time / 1000 ||
-            batch->at("after") != event.at("before") || batch->value("maximum", 0.0) != event.value("maximum", 0.0)) {
-            batch = &batches.emplace_back(event);
-            ordered.push_back(batch);
+        auto [position, inserted] = previous.try_emplace(key, Run{ordered.size(), nullptr});
+        auto& run = position->second;
+        const auto* last = inserted ? nullptr : ordered[run.index];
+        // A checkpoint may already be on disk when the quiet timeout confirms
+        // this edge. Later combat can move the edge forward, never backward.
+        if (!last || (last->at("t").get<Time>() <= end) != (time <= end) ||
+            last->at("t").get<Time>() / 1000 != time / 1000 ||
+            last->at("after") != event.at("before") || last->value("maximum", 0.0) != event.value("maximum", 0.0)) {
+            run = {ordered.size(), nullptr};
+            ordered.push_back(&event);
             continue;
+        }
+        // Isolated ticks can be encoded directly from the read-only checkpoint.
+        auto& batch = run.combined;
+        if (!batch) {
+            batch = &batches.emplace_back(*last);
+            ordered[run.index] = batch;
         }
         (*batch)["after"] = event.at("after");
         (*batch)["regen_ticks"] = batch->value("regen_ticks", 1u) + 1;
@@ -103,7 +118,8 @@ struct EncodedDetail {
     std::size_t rows{};
 };
 
-EncodedDetail DetailText(const std::vector<Json>& events, const std::vector<Json>& reconciliation, bool compact = false)
+EncodedDetail DetailText(const std::vector<Json>& events, const std::vector<Json>& reconciliation,
+    std::optional<Time> end = std::nullopt)
 {
     if (events.empty() && reconciliation.empty()) return {};
     EncodedDetail result;
@@ -112,9 +128,9 @@ EncodedDetail DetailText(const std::vector<Json>& events, const std::vector<Json
         lane.text += '\n';
         ++lane.rows;
     };
-    if (compact) {
+    if (end) {
         std::deque<Json> batches;
-        for (const auto* row : CompactRegeneration(events, batches)) encode(result, *row);
+        for (const auto* row : CompactRegeneration(events, batches, *end)) encode(result, *row);
     } else {
         for (const auto& row : events) encode(result, row);
     }
@@ -176,7 +192,7 @@ void BattleArchive::Save(std::string_view session, std::int64_t updated, const J
         chunk.encoded.resize(size);
         return chunk;
     };
-    const auto eventRows = DetailText(detail.events, detail.reconciliation, true);
+    const auto eventRows = DetailText(detail.events, detail.reconciliation, summary.at("end_ms").get<Time>());
     const auto meleeRows = DetailText(detail.melee, {});
     const auto raw = compress(eventRows.text);
     const auto melee = compress(meleeRows.text);
@@ -185,7 +201,8 @@ void BattleArchive::Save(std::string_view session, std::int64_t updated, const J
         if (row.contains("resource_write_module") && row.value("cause", std::string{}) == "unknown" && row.value("credit_target", 0u)) {
             Json compact = Json::object();
             for (const auto* key : {"type","seq","t","channel","av","cause","source_evidence","source","target","credit_target",
-                "before","after","delta","requested","maximum","resource_write_module"}) {
+                "before","after","delta","requested","maximum","resource_write_module","health_change_only",
+                "runtime_target","runtime_source"}) {
                 if (const auto value = row.find(key); value != row.end()) compact[key] = *value;
             }
             if (row.contains("measured_delta") && row.at("measured_delta") != row.at("delta"))

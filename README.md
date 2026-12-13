@@ -1,6 +1,6 @@
 # Skyrim Party Meter
 
-An in-game combat meter for Skyrim Special Edition. It shows damage, damage taken and healing for the player and their followers. Select a party member to see their skill breakdown, or open a saved encounter in the SKSE menu.
+An in-game combat meter for Skyrim Special Edition. It shows damage dealt, damage taken, healing and resource changes for the player and their followers. Select a party member to see their skill breakdown, or open a saved encounter in the SKSE menu.
 
 ## Build
 
@@ -13,4 +13,4 @@ vcpkg install --triplet x64-windows-static-md
 .\tools\build_source_distribution.ps1
 ```
 
-The DLL is written to `build/SkyrimPartyMeter.dll`. Copy it to `Data/SKSE/Plugins/` and the two JSON files from `locales/` to `Data/SKSE/Plugins/SkyrimPartyMeter/locales/`.
+The DLL is written to `build/SkyrimPartyMeter.dll`. Copy it to `Data/SKSE/Plugins/` and copy `src/resource-modules.json` to `Data/SKSE/Plugins/SkyrimPartyMeter/`. Copy the two JSON files from `locales/` to `Data/SKSE/Plugins/SkyrimPartyMeter/locales/`.

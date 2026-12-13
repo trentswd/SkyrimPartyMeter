@@ -1,6 +1,7 @@
 #pragma once
 
 namespace party {
+inline constexpr auto moduleKeyText = R"PARTYMETER(@PARTY_METER_MODULES_JSON@)PARTYMETER";
 inline constexpr auto englishText = R"PARTYMETER(@PARTY_METER_EN_CPP@)PARTYMETER";
 inline constexpr auto chineseText = R"PARTYMETER(@PARTY_METER_ZH_CPP@)PARTYMETER";
 }

@@ -168,15 +168,28 @@ const FollowerEvidence::ChangeRecord* FollowerEvidence::ChangeFor(const Resource
     return match;
 }
 
-void FollowerEvidence::Push(Json record)
+bool FollowerEvidence::Push(Json record)
 {
-    const auto type = record.at("type");
-    const auto kind = record.value("kind", std::string{});
+    const auto stamp = record.find("t");
+    if (stamp == record.end() || !stamp->is_number_integer() ||
+        (!stamp->is_number_unsigned() && stamp->get<std::int64_t>() < 0)) return false;
+    const auto time = stamp->get<Time>();
+    const auto& type = record.at("type");
+    // A confirmed native regeneration tick cannot be a weapon or script candidate.
+    // Keep it in FIFO order so later observations cannot overtake it.
     const auto cause = record.value("cause", std::string{});
+    const auto channel = record.value("channel", std::string{});
+    if (type == "settlement" && cause == "regen" && channel == "actor_value" &&
+        record.value("source_evidence", std::string{}) == "native_regeneration" &&
+        !record.contains("application_candidate") && !record.contains("weapon_candidate")) {
+        pending.push_back({std::move(record), time, matchWindow, true});
+        return true;
+    }
+    const auto kind = record.value("kind", std::string{});
     if (type == "settlement" && record.contains("measured_delta") && record.contains("before") && record.contains("after") &&
         !IsEstablishedResourceCause(cause)) {
         changes.push_back({ReadChange(record), record.value("source", 0u), record.value("engine_source", 0u),
-            record.value("channel", std::string{}) == "actor_value", record.value("native_source_conflict", false)});
+            channel == "actor_value", record.value("native_source_conflict", false)});
     } else if (kind == "script_resource") {
         hints.push_back({ReadChange(record), record.at("source").get<Id>(), record.value("skill_spell", 0u),
             record.value("listener_effect", 0u), record.value("script_skill", std::string{}), record.at("skill_text"),
@@ -190,7 +203,10 @@ void FollowerEvidence::Push(Json record)
     }
     applications.Push(record);
     weapons.Push(record);
-    pending.push_back(std::move(record));
+    const bool extended = record.value("application_candidate", false) || record.value("weapon_candidate", false) ||
+        (channel == "effect" && record.value("spell", 0u));
+    pending.push_back({std::move(record), time, extended ? WeaponEvidence::horizon : matchWindow, false});
+    return true;
 }
 
 void FollowerEvidence::LinkLaunch(Json& row) const
@@ -252,7 +268,7 @@ void FollowerEvidence::Resolve(Json& row) const
     }
     if (row.at("type") != "settlement") return;
     LinkLaunch(row);
-    if (row.value("channel", std::string{}) != "actor_value") return;
+    if (hints.empty() || row.value("channel", std::string{}) != "actor_value") return;
     const auto seq = row.at("seq").get<std::uint64_t>();
     const auto change = std::ranges::find_if(changes, [&](const auto& candidate) { return candidate.value.sequence == seq; });
     if (change == changes.end()) return;
@@ -284,16 +300,19 @@ void FollowerEvidence::Resolve(Json& row) const
     for (const auto* key : {"candidate_source", "candidate_spell", "candidate_spell_name", "candidate_hint_seq"}) row.erase(key);
 }
 
-void FollowerEvidence::Flush(Time now, const std::function<void(const Json&)>& emit, bool complete, bool reliable)
+void FollowerEvidence::Flush(Time now, const std::function<void(Json&)>& emit, bool complete, bool reliable)
 {
     while (!pending.empty()) {
-        const auto time = pending.front().at("t").get<Time>();
-        const auto& first = pending.front();
-        const auto window = first.value("application_candidate",false) || first.value("weapon_candidate",false) || (first.value("channel",std::string{}) == "effect" && first.value("spell",0u)) ?
-            WeaponEvidence::horizon : matchWindow;
-        if (!complete && (time > now || now - time <= window)) break;
-        auto entry = std::move(pending.front());
+        auto& first = pending.front();
+        const auto time = first.time;
+        if (!complete && (time > now || now - time <= first.window)) break;
+        const bool passive = first.passive;
+        auto entry = std::move(first.row);
         pending.pop_front();
+        if (passive) {
+            emit(entry);
+            continue;
+        }
         if (reliable) {
             applications.Resolve(entry);
             weapons.Resolve(entry);
@@ -304,7 +323,7 @@ void FollowerEvidence::Flush(Time now, const std::function<void(const Json&)>& e
         else { entry.erase("weapon_candidate"); entry.erase("application_candidate"); }
         emit(entry);
     }
-    const auto earliest = pending.empty() ? now : pending.front().at("t").get<Time>();
+    const auto earliest = pending.empty() ? now : pending.front().time;
     applications.Prune(earliest);
     weapons.Prune(earliest);
     const auto expired = [earliest](Time time, Time window) { return earliest > time && earliest - time > window; };

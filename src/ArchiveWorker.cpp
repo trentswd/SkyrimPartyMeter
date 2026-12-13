@@ -111,8 +111,22 @@ void ArchiveWorker::Write() noexcept
         for (unsigned attempt = 0; attempt < 2; ++attempt) {
             try {
                 if (!archive) archive.emplace(database, true);
-                if (!job.summary.is_null()) archive->Save(session, job.date, job.summary, job.detail, job.part);
-                archive->Prune(job.limits);
+                if (job.summary.is_null()) {
+                    // A retention change can remove the current fight's existing detail.
+                    archive->Prune(job.limits);
+                    prunedFight = 0;
+                    prunedWithDetail = false;
+                } else {
+                    archive->Save(session, job.date, job.summary, job.detail, job.part);
+                    const auto id = job.summary.at("id").get<unsigned>();
+                    const bool detail = !job.detail.events.empty() || !job.detail.reconciliation.empty() || !job.detail.melee.empty();
+                    // Additional chunks of an existing fight do not consume more retention slots.
+                    if (id != prunedFight || (detail && !prunedWithDetail) || job.summary.at("reason") != "checkpoint") {
+                        archive->Prune(job.limits);
+                        prunedFight = id;
+                        prunedWithDetail = detail;
+                    }
+                }
                 break;
             } catch (const std::exception&) {
                 archive.reset();

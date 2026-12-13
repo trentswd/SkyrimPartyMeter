@@ -1,9 +1,11 @@
 #include "Meter.h"
 #include "Localization.h"
+#include "ResourceWriter.h"
 
 #include <algorithm>
 #include <cmath>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 
 namespace party {
@@ -13,29 +15,45 @@ constexpr std::array resourceNames{"health", "magicka", "stamina"};
 Actor ReadActor(const Json& value)
 {
     return { value.at("id").get<Id>(), value.value("name", std::string{}), value.value("owner", 0u),
-        value.value("level", 0u), value.value("max_health", 0.0), value.value("boss", false) };
+        value.value("level", 0u), value.value("max_health", 0.0), value.value("boss", false),
+        value.value("runtime_id", 0u) };
 }
 
 Json WriteActor(const Actor& actor)
 {
-    return { {"id", actor.id}, {"name", actor.name}, {"owner", actor.owner}, {"level", actor.level},
+    Json result = { {"id", actor.id}, {"name", actor.name}, {"owner", actor.owner}, {"level", actor.level},
         {"max_health", actor.maxHealth}, {"boss", actor.boss} };
+    if (actor.runtimeId) result["runtime_id"] = actor.runtimeId;
+    return result;
 }
 
 Json ActorText(const Actor& actor)
 {
     if (!actor.name.empty()) return actor.name;
-    return TextRef("combat.actor.unnamed", {actor.id});
+    return TextRef("combat.actor.unnamed", {actor.RuntimeId()});
 }
 
 // A bare AV debit proves a loss of Health, but supplies no hit, actor or effect.
 bool IsUnverifiedHealthDebit(const Json& row)
 {
     return row.at("av") == "health" && row.at("delta").get<double>() < 0 &&
-        row.value("channel", std::string{}) == "actor_value" && row.value("cause", std::string{}) == "unknown" &&
-        !row.value("source", 0u) && !row.value("engine_source", 0u) && !row.value("effect", 0u) &&
-        !row.value("spell", 0u) && !row.value("hit_seq", 0u) && !row.value("health_write_source", 0u) &&
-        !row.value("native_source_conflict", false) && row.value("measurement", std::string{}) == "actor_value_delta";
+        row.value("cause", std::string{}) == "unknown" && BareHealthChange(row);
+}
+
+bool UnboundZero(const Json& row)
+{
+    const auto hp = row.value("before", 0.0);
+    return hp > 0 && row.value("after", 1.0) == 0 && std::abs(row.value("delta", 0.0) + hp) < .001 &&
+        std::abs(row.value("requested", 0.0) + hp) < .001 && row.value("excess", 0.0) == 0 &&
+        row.value("channel", std::string{}) == "health" &&
+        row.value("measurement", std::string{}) == "native_health_write_delta" &&
+        row.value("cause", std::string{}) == "unknown" && !row.value("native_source_conflict", false) &&
+        !row.value("source", 0u) && !row.value("engine_source", 0u) && !row.value("health_write_source", 0u) &&
+        !row.value("hit_seq", 0u) && !row.value("spell", 0u) && !row.value("effect", 0u) &&
+        !row.value("weapon", 0u) && !row.value("instance", 0u) && !row.contains("hit_binding") &&
+        !row.value("projectile", 0u) && !row.value("trigger_seq", std::uint64_t{}) &&
+        !row.value("source_hint_seq", std::uint64_t{}) && !row.contains("resource_write_module") &&
+        row.value("relation", std::string{}) != "hostile";
 }
 
 std::string SkillKey(const Json& event)
@@ -58,9 +76,19 @@ void SkillTotal(Member& member, const Json& event, std::string_view category, co
 {
     const auto key = std::string(category) + '/' + identity;
     auto& skill = member.skills[key];
-    skill.name = event.value("skill", std::string{});
-    skill.nameText = event.value("skill_text", Json{});
+    // Repeated ticks normally share the same label. Keep one copy per skill
+    // and add recipient context only when displaying or saving a summary.
+    if (const auto name = event.find("skill"); name != event.end())
+        skill.name = name->get_ref<const std::string&>();
+    else skill.name.clear();
+    if (const auto text = event.find("skill_text"); text != event.end()) {
+        if (skill.nameText != *text) skill.nameText = *text;
+    } else skill.nameText = nullptr;
     if (skill.name.empty() && skill.nameText.is_null()) skill.nameText = TextRef("combat.skill.unknown");
+    if (category == "healing" || category == "received") {
+        const auto source = event.value("source", Id{});
+        skill.recipients |= !source ? 3u : source == event.at("target").get<Id>() ? 1u : 2u;
+    }
     skill.total += amount;
     if (!skill.minimum || amount < *skill.minimum) skill.minimum = amount;
     if (amount > skill.maximum) {
@@ -87,6 +115,14 @@ void SkillTotal(Member& member, const Json& event, std::string_view category, co
 
 }
 
+Json Skill::DisplayText() const
+{
+    if (recipients != 1u && recipients != 2u) return nameText;
+    const auto label = nameText.is_null() ? Json(name) : nameText;
+    return recipients == 1u ? TextRef("combat.skill.heal_self", {label}) :
+        TextRef("combat.skill.heal_other", {label});
+}
+
 void OrderDetails(std::vector<Json>& rows, bool outOfOrder)
 {
     if (outOfOrder || std::ranges::any_of(rows, [](const Json& row) { return row.contains("opening_recovered"); }))
@@ -110,8 +146,10 @@ Json Encounter::Report(bool detail) const
     for (const auto& [memberId, member] : members) {
         Json skills = Json::array();
         for (const auto& [key, skill] : member.skills) {
-            skills.push_back({{"key", key}, {"name", Locales().Resolve(skill.nameText, skill.name)},
-                {"name_text", skill.nameText}, {"total", skill.total}, {"max", skill.maximum},
+            auto label = skill.DisplayText();
+            const auto display = Locales().Resolve(label, skill.name);
+            skills.push_back({{"key", key}, {"name", display},
+                {"name_text", std::move(label)}, {"total", skill.total}, {"max", skill.maximum},
                 {"max_name", Locales().Resolve(skill.maximumNameText, skill.maximumName)},
                 {"max_name_text", skill.maximumNameText}, {"hits", skill.hits}, {"ticks", skill.ticks},
                 {"physical_hits",skill.physicalHits},{"critical_hits",skill.criticalHits}});
@@ -129,13 +167,22 @@ Json Encounter::Report(bool detail) const
             {"damage_by_target", member.damageByTarget}, {"taken_by_source",member.takenBySource},
             {"healing_by_target",member.healingByTarget},{"received_by_source",member.receivedBySource},{"timeline", member.timeline}, {"active_seconds", member.activeSeconds},
             {"peak_second", member.peakSecond}});
+        if (member.selfDamage) memberRows.back()["self_damage"] = member.selfDamage;
         if (!member.melee.empty()) memberRows.back()["melee"] = member.melee;
         if (!member.unknownWriters.empty()) memberRows.back()["unknown_writers"] = member.unknownWriters;
+        if (!member.verifiedWriters.empty()) memberRows.back()["verified_writers"] = member.verifiedWriters;
+        if (!member.writerMethods.empty()) memberRows.back()["writer_methods"] = member.writerMethods;
     }
     for (const auto& [enemyId, actor] : enemies) enemyRows.push_back(WriteActor(actor));
     Json report{{"id", id}, {"title", Title()}, {"title_text", TitleText()}, {"start_ms", start}, {"end_ms", end},
         {"reason", reason}, {"members", std::move(memberRows)}, {"enemies", std::move(enemyRows)}};
     if (lastEffectiveHeal > end) report["healing_end_ms"] = lastEffectiveHeal;
+    if (recoveryClosed) report["recovery_cutoff_ms"] = end;
+    if (zeroSeen) {
+        report["summon_zeros"] = {{"seen",zeroSeen},{"outside_party",zeroOutside},
+            {"in_scope",zeroSeen-zeroOutside},{"in_detail",zeroDetailed}};
+        if (!excludedZeros.empty()) report["summon_zeros"]["outside_samples"] = excludedZeros;
+    }
     if (!splitEvidence.is_null()) report["split_evidence"] = splitEvidence;
     report["deaths"] = deaths;
     report["unknown_enemy_damage"] = unknownEnemyDamage;
@@ -163,6 +210,7 @@ Encounter Encounter::FromSummary(const Json& report)
     result.start = report.at("start_ms").get<Time>();
     result.end = report.at("end_ms").get<Time>();
     result.lastEffectiveHeal = report.value("healing_end_ms", Time{});
+    result.recoveryClosed = report.contains("recovery_cutoff_ms");
     result.reason = report.at("reason").get<std::string>();
     result.splitEvidence = report.value("split_evidence", Json{});
     result.unknownEnemyDamage = report.value("unknown_enemy_damage",decltype(result.unknownEnemyDamage){});
@@ -171,6 +219,12 @@ Encounter Encounter::FromSummary(const Json& report)
         result.otherActors.emplace(actor.id,actor);
     }
     result.deaths = report.value("deaths", std::vector<Json>{});
+    if (const auto zeros = report.find("summon_zeros"); zeros != report.end()) {
+        result.zeroSeen = zeros->value("seen", 0u);
+        result.zeroOutside = zeros->value("outside_party", 0u);
+        result.zeroDetailed = zeros->value("in_detail", 0u);
+        result.excludedZeros = zeros->value("outside_samples", std::vector<Json>{});
+    }
     result.disputedDamage = report.value("disputed_damage", 0.0);
     for (const auto& value : report.at("enemies")) {
         auto actor = ReadActor(value);
@@ -182,6 +236,7 @@ Encounter Encounter::FromSummary(const Json& report)
             .received = value.at("received").get<double>(), .overkill = value.at("overkill").get<double>(),
             .overheal = value.at("overheal").get<double>(), .friendly = value.at("friendly").get<double>(),
             .unknownLoss = value.at("unknown_loss").get<double>(), .unknownGain = value.at("unknown_gain").get<double>()};
+        member.selfDamage = value.value("self_damage", 0.0);
         member.swings = value.value("swings",0u);
         member.releases = value.value("releases",0u);
         member.melee = value.value("melee", decltype(member.melee){});
@@ -201,6 +256,8 @@ Encounter Encounter::FromSummary(const Json& report)
         member.peakSecond = value.value("peak_second", 0.0);
         member.resources = value.at("resources").get<decltype(member.resources)>();
         member.unknownWriters = value.value("unknown_writers", decltype(member.unknownWriters){});
+        member.verifiedWriters = value.value("verified_writers", Member::Writers{});
+        member.writerMethods = value.value("writer_methods", decltype(member.writerMethods){});
         for (const auto& row : value.at("skills")) {
             member.skills.emplace(row.at("key").get<std::string>(), Skill{
                 row.at("name").get<std::string>(), row.at("max_name").get<std::string>(),
@@ -238,12 +295,12 @@ Json Encounter::TitleText() const
     return actor;
 }
 
-Member& Meter::EnsureMember(const Actor& actor)
+Member& Meter::EnsureMember(const Actor& actor, bool refresh)
 {
     auto [it, added] = current->members.try_emplace(actor.id);
     auto& member = it->second;
     if (added) member.melee.emplace("attempts", 0u);
-    member.actor = actor;
+    if (added || refresh) member.actor = actor;
     return member;
 }
 
@@ -258,24 +315,109 @@ void Meter::Engage()
     for (const auto& [id, actor] : roster) EnsureMember(actor);
 }
 
+namespace {
+template<class Map>
+void Remember(Map& shadow, const Map& live, const typename Map::key_type& key)
+{
+    if (shadow.contains(key)) return;
+    const auto it = live.find(key);
+    if (it != live.end()) shadow.emplace(key, it->second);
+    else shadow.try_emplace(key);
+}
+
+template<class Map>
+void SwapTouched(Map& shadow, Map& live)
+{
+    for (auto& [key, value] : shadow) {
+        auto& slot = live[key];
+        std::swap(slot, value);
+        if constexpr (std::is_same_v<typename Map::mapped_type, Skill>) {
+            if (!slot.Count()) live.erase(key);
+        } else if constexpr (std::is_same_v<typename Map::mapped_type, double>) {
+            if (slot == 0) live.erase(key);
+        } else if (slot.empty()) live.erase(key);
+    }
+}
+
+void SwapRecovery(Member& state, Member& m)
+{
+    std::swap(state.healing, m.healing);
+    std::swap(state.received, m.received);
+    std::swap(state.overheal, m.overheal);
+    std::swap(state.unknownGain, m.unknownGain);
+    SwapTouched(state.healingByTarget, m.healingByTarget);
+    SwapTouched(state.receivedBySource, m.receivedBySource);
+    SwapTouched(state.skills, m.skills);
+    SwapTouched(state.resources, m.resources);
+    SwapTouched(state.unknownWriters, m.unknownWriters);
+    SwapTouched(state.verifiedWriters, m.verifiedWriters);
+    SwapTouched(state.writerMethods, m.writerMethods);
+}
+}
+
+void Meter::SyncRecovery(bool hide)
+{
+    const bool confirmed = recoveryAnchor < current->end;
+    if (confirmed) hide = false;
+    if (recoveryHidden != hide) {
+        for (auto& [id, state] : recovery) {
+            auto it = current->members.find(id);
+            if (it != current->members.end()) SwapRecovery(state, it->second);
+        }
+    }
+    recoveryHidden = hide;
+    current->recoveryClosed = hide;
+    if (hide) current->lastEffectiveHeal = std::min(current->end, current->lastEffectiveHeal);
+    if (confirmed) {
+        recovery.clear();
+        recoveryAnchor = current->end;
+    }
+}
+
+Member& Meter::TrackRecovery(Member& member)
+{
+    auto [it, added] = recovery.try_emplace(member.actor.id);
+    auto& state = it->second;
+    if (added) {
+        state.healing = member.healing;
+        state.received = member.received;
+        state.overheal = member.overheal;
+        state.unknownGain = member.unknownGain;
+    }
+    return state;
+}
+
 void Meter::Finish(std::string reason)
 {
     if (reason != "quiet") {
         opening.clear();
         openingContacts.clear();
+        // A quiet split can occur inside Sample after the next roster arrived.
+        // Summon identity belongs to the live reference, not to a fight. Reuse
+        // and load boundaries independently invalidate these proofs.
+        observedSummons.clear();
+        summonOwnerHandles.clear();
     }
     resourceSamples.clear();
-    observedSummons.clear();
+    lethalAt.clear();
+    summonEndedAt.clear();
+    summonContactAt.clear();
     enemyLastSeen.clear();
     DrainMelee(true);
     if (!current) return;
+    if (reason == "quiet") current->end = std::max(lastHostile, current->lastSettlement);
+    // A forced boundary while a recent live edge still exists is not a quiet timeout.
+    const bool closeRecovery = reason == "quiet" || !engagedUntil || now > engagedUntil;
+    SyncRecovery(closeRecovery);
+    recovery.clear();
+    recoveryHidden = false;
+    recoveryAnchor = 0;
     if (!current->combatEvidence) {
         ++diagnostics["unconfirmed_encounter"];
         current.reset();
         return;
     }
     current->reason = std::move(reason);
-    if (current->reason == "quiet") current->end = std::max(lastHostile, current->lastSettlement);
     current->recentHealth.clear();
     Restore(std::move(*current));
     current.reset();
@@ -302,7 +444,8 @@ void Meter::CheckResumedEnemies(const auto& enemies)
 {
     if (!current || enemies.empty() || enemyLastSeen.empty() || now <= engagedUntil) return;
     const auto gap = now - lastHostile;
-    if (gap < differentEnemyGrace) return;
+    // Entire waves can change between consecutive spawns in a large fight.
+    if (gap < (LargeEngagement() ? 2 * differentEnemyGrace : differentEnemyGrace)) return;
     // A long encounter can contain enemies that left the engagement well before the lull.
     unsigned known = 0, recent = 0;
     for (Id id : enemies) {
@@ -355,23 +498,129 @@ void Meter::AddEnemy(Id id)
     }
 }
 
-void Meter::RecoverOpening(Id target)
+void Meter::RecoverOpening(Id target, Id opponent)
 {
+    if (opening.empty()) return;
+    const auto credit = Credit(target);
     for (auto it = opening.begin(); it != opening.end();) {
         auto& settled = it->record;
-        if (settled.at("target") != target || it->party != (Credit(target) != 0)) { ++it; continue; }
+        Id src{}, dst = credit;
+        if (it->participant) {
+            // Only an exact hostile edge can confirm a deferred scene check.
+            // Do not transfer a summon's hit if ownership changed meanwhile.
+            if (it->participant != target || it->enemy != opponent || it->credit != credit || Credit(opponent)) {
+                ++it;
+                continue;
+            }
+            if (settled.at("source") == target) { src = credit; dst = 0; }
+            settled["relation"] = "hostile";
+            settled["relation_evidence"] = "delayed_hostile_pair";
+        } else if (settled.at("target") != target || it->party != (credit != 0)) { ++it; continue; }
         current->start = std::min(current->start, settled.at("t").get<Time>());
         settled["opening_recovered"] = true;
-        Account(settled);
+        Account(settled, src, dst);
         it = opening.erase(it);
         ++diagnostics["opening_recovered"];
     }
 }
 
-void Meter::QueueOpening(const Json& record, bool party)
+void Meter::QueueOpening(const Json& record, bool party, Id participant, Id enemy, Id credit)
 {
     if (opening.size() == 256) { opening.pop_front(); ++diagnostics["opening_overflow"]; }
-    opening.push_back({record, party});
+    opening.push_back({record, party, participant, enemy, credit});
+}
+
+Id Meter::ReportId(Id runtime) const
+{
+    if (runtime < 0xFF000000u || aliases.empty()) return runtime;
+    const auto it = aliases.find(runtime);
+    return it == aliases.end() ? runtime : it->second;
+}
+
+bool Meter::NeedsIdentitySample(Id runtime, Id base, Id handle) const
+{
+    const auto it = identities.find(runtime);
+    return it == identities.end() || (base && it->second.base != base) ||
+        (handle && it->second.handle != handle);
+}
+
+void Meter::EndIdentity(Id key)
+{
+    if (key < 0xFF000000u) return;
+    const auto actor = actors.find(key);
+    if (actor == actors.end()) return;
+    const auto raw = actor->second.RuntimeId();
+    if (ReportId(raw) != key) return;
+    if (auto it = identities.find(raw); it != identities.end()) it->second.ended = true;
+}
+
+void Meter::ObserveIdentities(const Json& sample)
+{
+    for (const auto& row : sample.at("actors")) {
+        const auto id = row.at("id").get<Id>();
+        if (id < 0xFF000000u) continue;
+        const auto base = row.value("base_id", 0u), handle = row.value("ref_handle", 0u);
+        auto [it, fresh] = identities.try_emplace(id);
+        auto& old = it->second;
+        const bool summoned = row.value("summoned", false) || row.value("summon_caster", 0u);
+        const bool changedHandle = old.handle && handle && old.handle != handle;
+        // A refreshed handle or an ordinary resurrection alone is not identity evidence.
+        const bool newSummon = old.summoned && old.ended && summoned && changedHandle &&
+            row.value("alive", false);
+        const bool replaced = newSummon || (old.base && base && old.base != base &&
+            (!old.handle || !handle || changedHandle));
+        const bool collision = fresh && id > nextAlias && id != 0xFFFFFFFFu;
+        if (replaced || collision) {
+            const auto prior = ReportId(id);
+            while (nextAlias >= 0xFF000000u && (identities.contains(nextAlias) ||
+                actors.contains(nextAlias) || (current && current->enemies.contains(nextAlias)))) --nextAlias;
+            if (nextAlias < 0xFF000000u) { ++diagnostics["identity_exhausted"]; continue; }
+            aliases[id] = nextAlias--;
+            if (replaced) {
+                roster.erase(prior);
+                engaged.erase(prior);
+                enemyLastSeen.erase(prior);
+                resourceSamples.erase(prior);
+                observedSummons.erase(prior);
+                summonOwnerHandles.erase(prior);
+                summonEndedAt.erase(prior);
+                summonContactAt.erase(prior);
+                lethalAt.erase(prior);
+                ++diagnostics["dynamic_ref_reused"];
+            }
+            old = {};
+        }
+        if (base) old.base = base;
+        // A partial observation must not consume the handle transition before
+        // we can verify that a new live summon occupies the same runtime ID.
+        if (handle && !(old.handle && old.summoned && (row.value("identity_only", false) ||
+            (row.contains("alive") && !row.at("alive").get<bool>()))))
+            old.handle = handle;
+        old.summoned |= summoned;
+        if (row.value("alive", false)) old.ended = false;
+        else if (row.contains("alive")) old.ended = true;
+    }
+}
+
+// Translate at the report boundary. Previously checkpointed pages keep their original keys.
+const Json& Meter::ResolveActors(const Json& input, Json& storage) const
+{
+    if (aliases.empty()) return input;
+    const auto& kind = input.at("type").get_ref<const std::string&>();
+    // Samples and snapshots resolve each ID when read, without copying whole arrays.
+    if (kind == "sample" || kind == "snapshot" || kind == "clock" || kind == "diagnostic") return input;
+    for (const std::string_view field : {"source","target","combat_target","onset_target","engine_source",
+             "health_write_source","other_health_write_source","instance_source","effect_holder","candidate_source"}) {
+        const auto it = input.find(field);
+        if (it == input.end() || !it->is_number_integer()) continue;
+        const auto raw = it->get<Id>(), key = ReportId(raw);
+        if (key == raw) continue;
+        if (storage.is_null()) storage = input;
+        storage.at(field) = key;
+        if (field == "source") storage["runtime_source"] = raw;
+        if (field == "target") storage["runtime_target"] = raw;
+    }
+    return storage.is_null() ? input : storage;
 }
 
 void Meter::Sample(const Json& record)
@@ -381,15 +630,57 @@ void Meter::Sample(const Json& record)
     for (const auto& value : record.at("actors")) {
         auto actor = ReadActor(value);
         if (!actor.id) continue;
-        const auto caster = value.value("summon_caster", Id{});
+        if (const auto key = ReportId(actor.id); key != actor.id) {
+            actor.runtimeId = actor.id;
+            actor.id = key;
+        }
+        actor.owner = ReportId(actor.owner);
+        // ObserveIdentities has already separated reused dynamic IDs. A missing
+        // scene says nothing about the last known stats or the actor's death.
+        const bool identityOnly = value.value("identity_only", false);
+        if (identityOnly) {
+            if (const auto old = actors.find(actor.id); old != actors.end()) {
+                if (!old->second.name.empty()) actor.name = old->second.name;
+                actor.level = old->second.level;
+                actor.maxHealth = old->second.maxHealth;
+                actor.boss = old->second.boss;
+            }
+        }
+        const auto caster = ReportId(value.value("summon_caster", Id{}));
+        const bool summoned = value.value("summoned", false) || (caster && caster != actor.id) ||
+            (identityOnly && observedSummons.contains(actor.id));
+        const auto command = summoned ? ReportId(value.value("command_owner", Id{})) : Id{};
         const bool conflict = value.value("summon_caster_conflict", false) ||
+            (command && (command == actor.id || (actor.owner && actor.owner != command) || (caster && caster != command))) ||
             (caster && (caster == actor.id || (actor.owner && actor.owner != caster)));
         if (conflict) actor.owner = 0;
         else if (caster) actor.owner = caster;
+        else if (command) actor.owner = command;
+        const auto ended = ReportId(value.value("ended_caster", 0u));
+        const auto handle = value.value("ref_handle", Id{});
+        // Missing process data during teardown must not erase a witnessed link.
+        // A runtime ID alone cannot identify the same summoned actor.
+        if (const auto previous = actors.find(actor.id); !actor.owner && !conflict &&
+            previous != actors.end() && previous->second.owner) {
+            const auto proof = summonOwnerHandles.find(actor.id);
+            const bool sameHandle = handle && proof != summonOwnerHandles.end() && proof->second == handle;
+            const bool sameEnd = ended && previous->second.owner == ended &&
+                (!handle || proof == summonOwnerHandles.end() || sameHandle);
+            if (sameEnd || (!ended && sameHandle && (summoned || !value.value("alive", true))))
+                actor.owner = previous->second.owner;
+        }
+        if (actor.owner && summoned && handle && !ended)
+            summonOwnerHandles[actor.id] = handle;
+        else if (!summonOwnerHandles.empty())
+            summonOwnerHandles.erase(actor.id);
         actors.insert_or_assign(actor.id, actor);
-        if (caster && !conflict) observedSummons.insert(actor.id);
+        if (summoned) observedSummons.insert(actor.id);
+        if (caster || conflict) summonEndedAt.erase(actor.id);
+        if (ended && !caster && !conflict && actor.owner == ended && observedSummons.contains(actor.id))
+            summonEndedAt.try_emplace(actor.id, now);
         if (actor.owner || conflict || observedSummons.contains(actor.id)) {
             roster.erase(actor.id);
+            // An incomplete poll cannot erase the owner of past settlements.
             if (current && actor.owner) {
                 const auto it = current->members.find(actor.id);
                 if (it != current->members.end() || current->otherActors.contains(actor.id))
@@ -405,7 +696,7 @@ void Meter::Sample(const Json& record)
             }
         } else if (value.value("party", false)) {
             roster.insert_or_assign(actor.id, actor);
-            if (partial && current) EnsureMember(actor);
+            if (partial && current) EnsureMember(actor, true);
         }
         if (current) {
             const auto enemy = current->enemies.find(actor.id);
@@ -415,14 +706,12 @@ void Meter::Sample(const Json& record)
     if (partial) return;
     engaged.clear();
     for (const auto& edge : record.at("engaged")) {
-        if (Credit(edge.at(0).get<Id>()) && !Credit(edge.at(1).get<Id>())) {
-            const auto enemy = edge.at(1).get<Id>();
-            if (enemy) engaged.insert(enemy);
-        }
+        const auto enemy = ReportId(edge.at(1).get<Id>());
+        if (enemy && Credit(ReportId(edge.at(0).get<Id>())) && !Credit(enemy)) engaged.insert(enemy);
     }
     CheckResumedEnemies(engaged);
     if (current) {
-        for (const auto& [id, actor] : roster) EnsureMember(actor);
+        for (const auto& [id, actor] : roster) EnsureMember(actor, true);
     }
     if (!engaged.empty()) {
         Engage();
@@ -432,13 +721,15 @@ void Meter::Sample(const Json& record)
         for (const auto enemy : engaged) AddEnemy(enemy);
         if (!opening.empty()) {
             for (const auto& edge : record.at("engaged")) {
-                const auto participant = edge.at(0).get<Id>();
-                if (Credit(participant) && engaged.contains(edge.at(1).get<Id>())) RecoverOpening(participant);
+                const auto participant = ReportId(edge.at(0).get<Id>());
+                const auto opponent = ReportId(edge.at(1).get<Id>());
+                if (Credit(participant) && engaged.contains(opponent)) RecoverOpening(participant, opponent);
             }
         }
     } else {
         engagedUntil = 0;
     }
+    if (current) SyncRecovery(engaged.empty());
 }
 
 void Meter::Reconcile(const Json& record)
@@ -449,7 +740,7 @@ void Meter::Reconcile(const Json& record)
     if (now - snapshotTime > maximumInterval) resourceSamples.clear();
     std::map<Id, std::array<ResourceSample, 3>> next;
     for (const auto& actor : record.at("actors")) {
-        const auto id = actor.at("id").get<Id>();
+        const auto id = ReportId(actor.at("id").get<Id>());
         if (!current->members.contains(id) && !current->enemies.contains(id)) continue;
         const auto& values = actor.at("values");
         const auto& maxima = actor.at("maxima");
@@ -476,6 +767,41 @@ void Meter::Reconcile(const Json& record)
     }
     resourceSamples.swap(next);
     snapshotTime = now;
+}
+
+void Meter::IngestSettlement(const Json& row)
+{
+    const bool debit = IsUnverifiedHealthDebit(row);
+    const bool writer = row.contains("resource_write_module") || row.contains("resource_method") ||
+        row.contains("resource_method_key");
+    const auto target = row.at("target").get<Id>();
+    const bool zero = current && row.at("av") == "health" && observedSummons.contains(target) && UnboundZero(row);
+    if (!debit && !writer && !zero) return Settle(row);
+    auto measured = row;
+    if (writer) ResolveWriter(measured, debit);
+    if (debit) measured["health_change_only"] = true;
+    if (zero && row.at("seq").get<std::uint64_t>() > lastSequence) {
+        const auto owner = actors.at(target).owner;
+        const auto recent = [&](const auto& times, Id id) {
+            const auto it = times.find(id);
+            return it != times.end() && now >= it->second && now - it->second <= 250;
+        };
+        const bool ended = recent(summonEndedAt, target);
+        const bool ownerDown = owner && recent(lethalAt, owner);
+        const bool contact = recent(summonContactAt, target);
+        const auto evidence = contact ? "summon_zero_contact" : ended ? "summon_effect_dispelled" :
+            ownerDown ? "summon_owner_down" : "summon_zero_unconfirmed";
+        measured["summon_zero_evidence"] = evidence;
+        ++diagnostics[evidence];
+        ++current->zeroSeen;
+        // An exact anonymous reset on a known summon is not evidence of a hit.
+        // Preserve uncertain resets separately without asserting a cause or owner.
+        if (!contact) {
+            measured["health_change_only"] = true;
+            measured["cause"] = "summon_zero";
+        }
+    }
+    Settle(measured);
 }
 
 void Meter::Settle(const Json& record)
@@ -505,26 +831,47 @@ void Meter::Settle(const Json& record)
     }
     const bool unknownOnEnemy = !source && current && current->enemies.contains(target);
     const bool healthOnly = record.value("health_change_only", false);
-    const bool disputedParty = conflict && current && (Credit(record.value("engine_source", 0u)) ||
-        Credit(record.value("health_write_source", 0u)) || Credit(record.value("other_health_write_source", 0u)) ||
-        Credit(record.value("instance_source", 0u)));
-    if (!src && !dst && !unknownOnEnemy && !disputedParty) {
-        if (!healthOnly && !source && delta < 0 && (av == "health" || record.value("cause", std::string{}) == "drain")) {
-            QueueOpening(record, false);
-        } else ++diagnostics["outside_party"];
-        return;
-    }
+    // Open or split the fight before recording a lethal first hit. The old
+    // fight's cleanup otherwise loses this owner's death and the new lifetime.
     const bool hostile = record.value("relation", std::string{}) == "hostile" && (src != 0) != (dst != 0);
     if (hostile && delta < 0) {
         const auto enemy = src ? target : source;
         CheckResumedEnemies(std::array{enemy});
         Engage();
         AddEnemy(enemy);
-        RecoverOpening(src ? source : target);
+        RecoverOpening(src ? source : target, enemy);
         lastHostile = now;
+    }
+    if (current && av == "health") {
+        if (delta > 0 && record.value("after", 0.0) > 0) lethalAt.erase(target);
+        if (delta < 0 && record.value("before", 0.0) > 0 && record.value("after", 1.0) <= 0) {
+            if (!healthOnly) lethalAt[target] = now;
+            if (!healthOnly || record.contains("summon_zero_evidence")) EndIdentity(target);
+        }
+    }
+    const bool disputedParty = conflict && current && (Credit(record.value("engine_source", 0u)) ||
+        Credit(record.value("health_write_source", 0u)) || Credit(record.value("other_health_write_source", 0u)) ||
+        Credit(record.value("instance_source", 0u)));
+    if (!src && !dst && !unknownOnEnemy && !disputedParty) {
+        if (current && record.contains("summon_zero_evidence")) {
+            ++current->zeroOutside;
+            if (current->excludedZeros.size() < 8)
+                current->excludedZeros.push_back({{"seq",sequence},{"t",now},{"target",target},
+                    {"runtime_id",actors.at(target).RuntimeId()},{"owner",actors.at(target).owner},
+                    {"delta",delta},{"evidence",record.at("summon_zero_evidence")}});
+            ++diagnostics["outside_party"];
+            return;
+        }
+        if (!healthOnly && !source && delta < 0 && (av == "health" || record.value("cause", std::string{}) == "drain")) {
+            QueueOpening(record, false);
+        } else ++diagnostics["outside_party"];
+        return;
     }
     if (!current) {
         if (!healthOnly && !source && dst && av == "health" && delta < 0) QueueOpening(record, true);
+        else if (!healthOnly && source && (bool(src) != bool(dst)) && av == "health" && delta < 0 &&
+                 record.value("relation", std::string{}) == "pending_scene")
+            QueueOpening(record, true, src ? source : target, src ? target : source, src ? src : dst);
         else ++diagnostics["outside_encounter"];
         return;
     }
@@ -533,15 +880,14 @@ void Meter::Settle(const Json& record)
         current->end = now;
         current->lastSettlement = now;
     }
-    Account(record);
+    Account(record, src, dst);
 }
 
-void Meter::Account(const Json& record)
+void Meter::Account(const Json& record, Id src, Id dst)
 {
     const auto time = record.at("t").get<Time>();
     const bool conflict = record.value("native_source_conflict", false);
     const auto source = conflict ? 0u : record.value("source", 0u), target = record.at("target").get<Id>();
-    const auto src = Credit(source), dst = Credit(target);
     const bool hostile = record.value("relation", std::string{}) == "hostile" && (src != 0) != (dst != 0);
     const bool unknownOnEnemy = !source && current->enemies.contains(target);
     const auto reason = record.value("cause", std::string{"unknown"});
@@ -552,7 +898,8 @@ void Meter::Account(const Json& record)
             if (auto it = actors.find(id); it != actors.end()) current->otherActors.emplace(id,it->second);
         }
     }
-    if (reason == "unknown" || (!source && reason != "regen")) ++diagnostics["unattributed"];
+    if (reason == "unknown" || (!source && reason != "regen" && reason != "summon_zero" &&
+        record.value("source_evidence", std::string{}) != "verified_module_write")) ++diagnostics["unattributed"];
     auto* from = src ? &EnsureMember(roster.at(src)) : nullptr;
     auto* to = dst ? &EnsureMember(roster.at(dst)) : nullptr;
     const bool healthOnly = record.value("health_change_only", false);
@@ -560,15 +907,23 @@ void Meter::Account(const Json& record)
         current->combatEvidence = true;
     const double amount = std::abs(delta);
     const double excess = record.value("excess", 0.0);
+    const bool pending = time > current->end && (delta > 0 || (av == "health" && reason == "heal"));
+    if (recoveryAnchor != current->end) SyncRecovery(false);
+    if (pending && !recoveryHidden && now > engagedUntil) SyncRecovery(true);
+    const bool selfDamage = src && src == dst && av == "health" && !healthOnly &&
+        (delta < 0 || (delta == 0 && record.value("measured_delta", delta) < 0));
     // Writes that begin and end with no usable Health cannot overkill the target again.
     // The lethal write still contributes its excess even if its death event arrived first.
     const bool belowZeroWrite = av == "health" && delta == 0 && excess > 0 &&
         record.value("measured_delta", delta) < 0 && record.value("before", 1.0) <= 0 && record.value("after", 1.0) <= 0;
-    const auto skillKey = (av == "health" && (delta < 0 || reason == "heal")) || current->events.size() < detailLimit ? SkillKey(record) : std::string{};
+    // Only damage and healing drill-downs filter by skill. Resource rows use the writer and cause.
+    const auto skillKey = av == "health" && ((!healthOnly && delta < 0) || reason == "heal")
+        ? SkillKey(record) : std::string{};
     if (delta < 0 && av == "health" && !healthOnly) {
         if (conflict) current->disputedDamage += amount;
         else if (unknownOnEnemy) current->unknownEnemyDamage[target] += amount;
-        if (from) {
+        if (selfDamage) from->selfDamage += amount;
+        else if (from) {
             from->damageByTarget[target] += amount;
             from->timeline[time / 5000 * 5000] += amount;
             const auto second = time / 1000;
@@ -591,16 +946,28 @@ void Meter::Account(const Json& record)
             SkillTotal(*to, record, "taken", skillKey, amount);
         }
     } else if (!healthOnly && av == "health" && record.value("measured_delta", delta) < 0) {
-        if (from && !belowZeroWrite) from->overkill += excess;
+        if (from && !selfDamage && !belowZeroWrite) from->overkill += excess;
     } else if (av == "health" && reason == "heal") {
-        if ((from || to) && delta > 0) current->lastEffectiveHeal = time;
+        if ((from || to) && delta > 0 && !recoveryHidden) current->lastEffectiveHeal = time;
         if (from) {
+            if (pending) {
+                auto& shadow = TrackRecovery(*from);
+                Remember(shadow.healingByTarget, from->healingByTarget, target);
+                Remember(shadow.skills, from->skills, "healing/" + skillKey);
+                if (recoveryHidden) from = &shadow;
+            }
             from->healingByTarget[target] += amount;
             from->healing += amount;
             from->overheal += excess;
             SkillTotal(*from, record, "healing", skillKey, amount);
         }
         if (to) {
+            if (pending) {
+                auto& shadow = TrackRecovery(*to);
+                Remember(shadow.receivedBySource, to->receivedBySource, source);
+                Remember(shadow.skills, to->skills, "received/" + skillKey);
+                if (recoveryHidden) to = &shadow;
+            }
             to->receivedBySource[source] += amount;
             to->received += amount;
             SkillTotal(*to, record, "received", skillKey, amount);
@@ -611,11 +978,24 @@ void Meter::Account(const Json& record)
         }
         if (to) {
             const auto key = av + "/" + (delta < 0 ? "loss/" : "gain/") + reason;
+            const auto module = record.find("resource_write_module");
+            if (pending) {
+                auto& shadow = TrackRecovery(*to);
+                Remember(shadow.resources, to->resources, key);
+                if (module != record.end()) {
+                    if (reason == "unknown") Remember(shadow.unknownWriters, to->unknownWriters, key);
+                    else Remember(shadow.verifiedWriters, to->verifiedWriters, key);
+                    if (record.contains("resource_method_key")) Remember(shadow.writerMethods, to->writerMethods, key);
+                }
+                if (recoveryHidden) to = &shadow;
+            }
             to->resources[key] += amount;
-            if (amount > 0 && reason == "unknown") {
-                const auto module = record.find("resource_write_module");
-                if (module != record.end() && module->is_string() && !module->get_ref<const std::string&>().empty())
-                    to->unknownWriters[key][module->get_ref<const std::string&>()] += amount;
+            if (amount > 0 && module != record.end()) {
+                auto& writers = reason == "unknown" ? to->unknownWriters : to->verifiedWriters;
+                const auto& dll = module->get_ref<const std::string&>();
+                writers[key][dll] += amount;
+                if (const auto method = record.find("resource_method_key"); method != record.end())
+                    to->writerMethods[key][dll][method->get_ref<const std::string&>()] += amount;
             }
             if (av == "health" && reason == "unknown") {
                 if (delta < 0) to->unknownLoss += amount;
@@ -653,8 +1033,10 @@ void Meter::Account(const Json& record)
         }
         saved["credit_source"] = src;
         saved["credit_target"] = dst;
-        saved["unattributed_enemy"] = !healthOnly && unknownOnEnemy;
-        saved["skill_key"] = skillKey;
+        if (selfDamage) saved["self_damage"] = true;
+        saved["unattributed_enemy"] = !healthOnly && unknownOnEnemy && av == "health" && delta < 0;
+        if (!skillKey.empty()) saved["skill_key"] = skillKey;
+        if (record.contains("summon_zero_evidence")) ++current->zeroDetailed;
         current->events.push_back(std::move(saved));
     } else if (detailLimit) ++diagnostics["detail_limit"];
 }
@@ -662,6 +1044,7 @@ void Meter::Account(const Json& record)
 void Meter::Contact(const Json& record)
 {
     const auto source = record.at("source").get<Id>(), target = record.at("target").get<Id>();
+    if ((source || record.value("weapon_contact", false)) && observedSummons.contains(target)) summonContactAt[target] = now;
     const auto src = Credit(source), dst = Credit(target);
     if (!src && !dst) return;
     if (record.value("hostile", false) && (src != 0) != (dst != 0)) {
@@ -671,8 +1054,9 @@ void Meter::Contact(const Json& record)
             CheckResumedEnemies(std::array{enemy});
             Engage();
             AddEnemy(enemy);
-            RecoverOpening(src ? source : target);
+            RecoverOpening(src ? source : target, enemy);
             lastHostile = current->end = now;
+            SyncRecovery(false);
         } else if (!current || !current->enemies.contains(enemy)) {
             // HitData is populated before the health write. Wait for that write
             // or an engaged edge before creating a fight from an ordinary contact.
@@ -718,6 +1102,8 @@ void Meter::Death(const Json& record)
 {
     const auto target = record.at("target").get<Id>();
     if (!current || (!Credit(target) && !current->enemies.contains(target))) return;
+    lethalAt[target] = now;
+    EndIdentity(target);
     current->combatEvidence = true;
     auto death = record;
     death["recent"] = Json::array();
@@ -765,10 +1151,17 @@ void Meter::DrainMelee(bool finish)
     }
 }
 
-void Meter::Ingest(const Json& record)
+// Installation status has no combat timestamp. Keep it out of the event timeline.
+void Meter::NoteCaptureStatus(unsigned installed, unsigned expected, bool healthWrite)
 {
-    const auto kind = record.at("type").get<std::string>();
-    const auto at = record.value("t", now);
+    if (!healthWrite) ++diagnostics["native_health_write_unavailable"];
+    if (installed < expected) diagnostics["capture_seats_skipped"] += expected - installed;
+}
+
+void Meter::Ingest(const Json& input)
+{
+    const auto& kind = input.at("type").get_ref<const std::string&>();
+    const auto at = input.value("t", now);
     if (at < now) {
         ++diagnostics["clock_regression"];
         return;
@@ -787,6 +1180,9 @@ void Meter::Ingest(const Json& record)
         current->splitEvidence = {{"gap_ms", now - lastHostile}, {"timeout_ms", quietTimeout}};
         Finish("quiet");
     }
+    if (kind == "sample") ObserveIdentities(input);
+    Json mapped;
+    const auto& record = ResolveActors(input, mapped);
     if (kind == "sample") {
         Sample(record);
         DrainMelee();
@@ -821,11 +1217,7 @@ void Meter::Ingest(const Json& record)
         const bool observe = record.at("seq").get<std::uint64_t>() > lastSequence && record.value("unarmed", false) &&
             record.value("hit_binding", std::string{}) == "native_write" && record.at("delta").get<double>() < 0 &&
             !record.value("native_source_conflict", false);
-        if (IsUnverifiedHealthDebit(record)) {
-            auto measured = record;
-            measured["health_change_only"] = true;
-            Settle(measured);
-        } else Settle(record);
+        IngestSettlement(record);
         if (observe) {
             if (const auto actor = Credit(record.value("source", 0u))) meleeLedger.Observe(record, actor, false);
         }
@@ -852,6 +1244,9 @@ void Meter::Ingest(const Json& record)
     else if (kind == "boundary") {
         Finish(record.at("reason").get<std::string>());
         actors.clear();
+        identities.clear();
+        aliases.clear();
+        nextAlias = 0xFFFFFFFEu;
         roster.clear();
         engaged.clear();
         engagedUntil = 0;
@@ -868,7 +1263,10 @@ void Meter::Ingest(const Json& record)
         ++diagnostics["script_resource_" + status];
     } else if (kind == "header") {
         if (record.at("schema") != 1) throw std::invalid_argument(Locales().Get("error.session.schema"));
-    } else if (kind == "clock") DrainMelee();
+    } else if (kind == "clock") {
+        if (current && now > engagedUntil && !recoveryHidden) SyncRecovery(true);
+        DrainMelee();
+    }
     else if (kind != "hint" && kind != "observation") {
         throw std::invalid_argument(Locales().Get("error.session.record"));
     }

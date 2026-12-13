@@ -18,8 +18,9 @@ Json DecodeFollowerEvent(ScriptEvent event, Id sender, std::string_view payload,
 class FollowerEvidence {
 public:
     static constexpr Time matchWindow = 180;
-    void Push(Json record);
-    void Flush(Time now, const std::function<void(const Json&)>& emit, bool complete = false, bool reliable = true);
+    // A rejected record never enters the time-ordered evidence queues.
+    bool Push(Json record);
+    void Flush(Time now, const std::function<void(Json&)>& emit, bool complete = false, bool reliable = true);
     void Clear();
 
 private:
@@ -58,7 +59,12 @@ private:
 
     WeaponEvidence weapons;
     EffectApplications applications;
-    std::deque<Json> pending;
+    struct Pending {
+        Json row;
+        Time time, window;
+        bool passive;
+    };
+    std::deque<Pending> pending;
     std::deque<ChangeRecord> changes;
     std::deque<ResourceHint> hints;
     std::deque<LaunchHint> launches;

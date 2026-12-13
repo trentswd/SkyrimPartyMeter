@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later WITH LicenseRef-Modding-Exception
 // Capture adapter provenance is recorded in CREDITS.txt. See COPYING and EXCEPTIONS.md.
+#include "ActorAccess.h"
 #include "AuditedCall.h"
 #include "BindingIndex.h"
 #include "Meter.h"
@@ -18,6 +19,7 @@
 #include <SKSE/SKSE.h>
 #include <Windows.h>
 #include "ArchiveWorker.h"
+#include "CaptureSlot.h"
 #include <spdlog/sinks/basic_file_sink.h>
 
 #include <algorithm>
@@ -93,8 +95,9 @@ Time Now()
 
 Meter meter;
 std::mutex queueMutex, meterMutex;
-std::array<Raw, 8192> queue;
-std::size_t queueSize{};
+constexpr std::size_t captureCapacity = 8192;
+// Reserve both buffers before activating capture. Only the game thread reads the drained batch.
+std::vector<Raw> queue, drainBuffer;
 std::uint64_t sequence{};
 unsigned dropped{};
 std::atomic_uint folded{};
@@ -145,6 +148,8 @@ struct ExternalResourceSite {
     AV value;
     ResourceOrigin origin;
     std::string label;
+    std::string module;
+    std::string methodKey;
 };
 std::filesystem::path externalResourceFile;
 std::vector<ExternalResourceSite> externalResourceSites;
@@ -152,10 +157,11 @@ std::vector<ExternalResourceSite> externalResourceSites;
 struct CombatResourcePath {
     std::uintptr_t writer{}, parent{};
     ResourceOrigin origin{};
-    std::string label;
+    std::string label, methodKey;
 };
 std::array<CombatResourcePath, 6> combatResourcePaths{};
 std::array<std::uintptr_t, 2> combatResourceWriters{};
+std::array<bool, 2> combatPathAvailable{};
 unsigned captureSeats{};
 std::atomic<std::shared_ptr<const HudSnapshot>> hudSnapshot;
 std::atomic_bool nativeMenuOpen{true}, menuCheckpoint{}, returnedToTitle{};
@@ -171,18 +177,18 @@ bool Capturing()
     return tracking.load(std::memory_order_acquire) && captureReady;
 }
 
-void Push(Raw value)
+void Push(const Raw& value)
 {
     if (!Capturing()) return;
     std::scoped_lock lock(queueMutex);
     if (!Capturing()) return;
-    if (queueSize == queue.size()) {
+    if (queue.size() >= captureCapacity) {
         ++dropped;
         return;
     }
-    value.time = Now();
-    value.seq = ++sequence;
-    queue[queueSize++] = value;
+    auto& slot = queue.emplace_back(value);
+    slot.time = Now();
+    slot.seq = ++sequence;
 }
 
 unsigned Mask(AV av)
@@ -298,15 +304,34 @@ struct Transaction {
 };
 thread_local Transaction* Transaction::top{};
 
-void ObserveAttack(RE::Actor* source, Raw& raw)
+// Direct AV callbacks still measure the engine-supplied transaction. Only the
+// game thread may follow optional actor links or inspect a scene/AI process.
+bool SceneReady(const RE::Actor* actor)
 {
-    if (!source) return;
-    const auto* process = source->GetHighProcess();
-    if (!process || !process->attackData) return;
-    const auto& data = *process->attackData;
+    return actor && GetCurrentThreadId() == captureGameThread.load(std::memory_order_relaxed) &&
+        InspectScene(actor) == SceneState::ready;
+}
+
+std::string_view PairRelation(RE::Actor* source, RE::Actor* target)
+{
+    if (!source || !target) return "unknown";
+    if (source == target) return "known_actor";
+    if (!SceneReady(source) || !SceneReady(target)) return "pending_scene";
+    return source->IsHostileToActor(target) || target->IsHostileToActor(source) ? "hostile" : "known_actor";
+}
+
+void CopyAttack(const RE::BGSAttackData& data, Raw& raw)
+{
     const std::string_view tag = data.event.c_str();
     tag.copy(raw.attackEvent.data(), raw.attackEvent.size() - 1);
     raw.attackSpell = data.data.attackSpell ? data.data.attackSpell->GetFormID() : 0;
+}
+
+void ObserveAttack(RE::Actor* source, Raw& raw)
+{
+    if (!SceneReady(source)) return;
+    const auto* process = source->GetHighProcess();
+    if (process && process->attackData) CopyAttack(*process->attackData, raw);
 }
 
 struct HealthWrite {
@@ -423,7 +448,8 @@ const ExternalResourceSite* ExternalResourceAt(std::uintptr_t caller)
 
 const CombatResourcePath* CombatResourceAt(std::uintptr_t writer, float change)
 {
-    if (!writer || writer != combatResourceWriters[change > 0 ? 1 : 0]) return nullptr;
+    const auto gain = change > 0 ? 1 : 0;
+    if (!writer || writer != combatResourceWriters[gain] || !combatPathAvailable[gain]) return nullptr;
     void* frames[8]{};
     const auto n = CaptureStackBackTrace(0, 8, frames, nullptr);
     for (unsigned i = 0; i + 1 < n; ++i) {
@@ -474,7 +500,7 @@ struct ObserveValueChange {
                         else if (caller == extraResourceCallers.attack) origin = ResourceOrigin::attackCost;
                         else if (caller == extraResourceCallers.block) origin = ResourceOrigin::blockCost;
                     }
-                    if (origin == ResourceOrigin::unknown && (resourceProbeEnabled || compatibilitySamples || value != AV::kHealth || requested > 0)) {
+                    if (origin == ResourceOrigin::unknown) {
                         resourceCaller = caller;
                         if (value == AV::kStamina) combatPath = CombatResourceAt(caller, requested);
                         if (combatPath) origin = combatPath->origin;
@@ -593,16 +619,18 @@ void SnapshotHit(const RE::HitData* data, Raw& raw)
 }
 
 // Sample at the swing, contact or physical write, before deferred journal processing.
-void SnapshotMelee(RE::Actor* source, RE::Actor* victim, Raw& raw)
+bool SnapshotMelee(RE::Actor* source, RE::Actor* victim, Raw& raw)
 {
     raw.unarmed = true;
+    if (!SceneReady(source)) return false;
     const auto origin = source->GetPosition();
     const auto focus = source->GetActorRuntimeData().currentCombatTarget.get();
-    if (focus) {
+    if (SceneReady(focus.get())) {
         raw.meleeFocus = focus->GetFormID();
         raw.focusDistance = origin.GetDistance(focus->GetPosition());
     }
-    if (victim) raw.victimDistance = origin.GetDistance(victim->GetPosition());
+    if (SceneReady(victim)) raw.victimDistance = origin.GetDistance(victim->GetPosition());
+    return !focus || raw.meleeFocus != 0;
 }
 
 void AddMeleeEvidence(Json& row, const Raw& raw)
@@ -647,7 +675,10 @@ struct NativeContact {
         if (Capturing() && data && !data->flags.any(RE::HitData::Flag::kPredictDamage)) {
             const auto victim = data->target.get();
             const auto source = data->aggressor.get();
-            if (victim && source && victim->GetActorRuntimeData().currentProcess == process) {
+            // HitData belongs to the engine callback, including on a worker.
+            // Only compare the pinned victim's process identity here. Do not
+            // follow that pointer or query its scene to accept a contact.
+            if (source && victim && process && victim->GetActorRuntimeData().currentProcess == process) {
                 Raw raw{};
                 raw.channel = Channel::contact;
                 raw.target = victim->GetFormID();
@@ -684,10 +715,12 @@ struct AttackAttempts final : RE::BSTEventSink<SKSE::ActionEvent> {
             using Slot = SKSE::ActionEvent::Slot;
             if (!raw.ranged && (event->slot == Slot::kLeft || event->slot == Slot::kRight)) {
                 raw.meleeSignal = {MeleeMarker::skseSwing, event->slot == Slot::kLeft ? MeleeHand::left : MeleeHand::right};
-                auto* item = event->sourceForm ? event->sourceForm :
-                    event->actor->GetEquippedObject(event->slot == SKSE::ActionEvent::Slot::kLeft);
-                auto* weapon = item ? item->As<RE::TESObjectWEAP>() : nullptr;
-                if (!item || (weapon && weapon->IsHandToHandMelee())) SnapshotMelee(event->actor, nullptr, raw);
+                if (event->sourceForm || SceneReady(event->actor)) {
+                    auto* item = event->sourceForm ? event->sourceForm :
+                        event->actor->GetEquippedObject(event->slot == Slot::kLeft);
+                    auto* weapon = item ? item->As<RE::TESObjectWEAP>() : nullptr;
+                    if (!item || (weapon && weapon->IsHandToHandMelee())) SnapshotMelee(event->actor, nullptr, raw);
+                }
             }
             Push(raw);
         }
@@ -708,8 +741,7 @@ struct MeleeGraphEvents final : RE::BSTEventSink<RE::BSAnimationGraphEvent> {
                 if (signal.marker == MeleeMarker::onset || signal.marker == MeleeMarker::preHit || MeleeRelease(signal)) {
                     if (GetCurrentThreadId() == captureGameThread.load(std::memory_order_relaxed)) {
                         if (auto* actor = event->holder->As<RE::Actor>()) {
-                            SnapshotMelee(actor, nullptr, raw);
-                            raw.exactMeleeTarget = true;
+                            raw.exactMeleeTarget = SnapshotMelee(actor, nullptr, raw);
                         }
                     }
                 }
@@ -813,15 +845,15 @@ struct FollowerEvents final : RE::BSTEventSink<SKSE::ModCallbackEvent> {
 void ProbeUnknownResourceWrite(const Json& row, std::uintptr_t caller);
 void FlushResourceProbe(Time time, bool boundary = false);
 
-void Emit(const Json& line)
+void Emit(Json& line)
 {
     if (resourceProbeEnabled) {
         const auto marker = line.find("_probe_caller");
         if (marker != line.end()) {
-            auto settlement = line;
-            settlement.erase("_probe_caller");
-            meter.Ingest(settlement);
-            ProbeUnknownResourceWrite(line, marker->get<std::uintptr_t>());
+            const auto caller = marker->get<std::uintptr_t>();
+            line.erase(marker);
+            meter.Ingest(line);
+            ProbeUnknownResourceWrite(line, caller);
             return;
         }
     }
@@ -835,8 +867,10 @@ void Record(Json line)
         followerEvidence.Clear();
         Emit(line);
         if (resourceProbeEnabled && line.at("type") == "boundary") FlushResourceProbe(line.at("t"), true);
-    } else {
-        followerEvidence.Push(std::move(line));
+    } else if (!followerEvidence.Push(std::move(line))) {
+        meter.RejectTimestamp();
+        if (meter.Diagnostics().at("invalid_timestamp") == 1)
+            SKSE::log::warn("[capture] dropped event reason=invalid_timestamp");
     }
 }
 
@@ -849,7 +883,11 @@ std::string Name(RE::TESForm* form)
 {
     if (!form) return {};
     if (auto* actor = form->As<RE::Actor>()) {
-        if (const auto* title = actor->GetDisplayFullName()) return title;
+        if (SceneReady(actor)) {
+            if (const auto* title = actor->GetDisplayFullName()) return title;
+        }
+        form = actor->GetBaseObject();
+        if (!form) return {};
     }
     if (auto* name = form->As<RE::TESFullName>()) return name->fullName.c_str();
     return {};
@@ -989,8 +1027,24 @@ void SetMeleeGraph(MeleeGraphWatch& watch, RE::BSTSmartPointer<RE::BShkbAnimatio
     if (watch.graph) static_cast<GraphSource*>(watch.graph.get())->AddEventSink(&meleeGraphEvents);
 }
 
+// Diagnostics only. Never reuse a previous result to grant access.
+std::map<Id, SceneState> lastScene;
+unsigned sceneLogs{};
+void NoteScene(Id id, SceneState state)
+{
+    if (sceneLogs >= 64) return;
+    auto [it, added] = lastScene.try_emplace(id, state);
+    if (!added && std::exchange(it->second, state) == state) return;
+    constexpr std::array labels{"unavailable", "no_cell", "detached", "no_model", "changed", "ready"};
+    ++sceneLogs;
+    SKSE::log::info("[actor-scene] t={} actor={:08X} state={} had_graph={}", Now(), id,
+        labels[static_cast<unsigned>(state)], meleeWatches.contains(id));
+}
+
 void ClearMeleeWatches()
 {
+    lastScene.clear();
+    sceneLogs = 0;
     for (auto& [id, watch] : meleeWatches) SetMeleeGraph(watch, {});
     meleeWatches.clear();
 }
@@ -1007,14 +1061,18 @@ unsigned UnarmedHands(RE::Actor& actor)
 
 void RefreshMeleeWatches(bool full)
 {
+    if (full) std::erase_if(lastScene, [](const auto& item) { return !meter.InParty(item.first); });
     for (auto it = meleeWatches.begin(); it != meleeWatches.end();) {
-        if (meter.Roster().contains(it->first)) { ++it; continue; }
+        if (meter.InParty(it->first)) { ++it; continue; }
         SetMeleeGraph(it->second, {});
         it = meleeWatches.erase(it);
     }
-    for (const auto& [id, member] : meter.Roster()) {
+    for (const auto& [key, member] : meter.Roster()) {
+        const auto id = member.RuntimeId();
         auto* actor = RE::TESForm::LookupByID<RE::Actor>(id);
-        const auto hands = actor && actor->Is3DLoaded() && !actor->IsDead() ? UnarmedHands(*actor) : 0u;
+        const auto state = InspectScene(actor);
+        NoteScene(id, state);
+        const auto hands = state == SceneState::ready && !actor->IsDead() ? UnarmedHands(*actor) : 0u;
         auto it = meleeWatches.find(id);
         if (!hands || full || it == meleeWatches.end()) {
             RE::BSTSmartPointer<RE::BShkbAnimationGraph> graph;
@@ -1025,7 +1083,7 @@ void RefreshMeleeWatches(bool full)
                 if (data.activeGraph < manager->graphs.size()) graph = manager->graphs[data.activeGraph];
                 else if (manager->graphs.size() == 1) graph = manager->graphs.front();
             }
-            if (!graph) {
+            if (!graph || !SceneReady(actor)) {
                 if (it != meleeWatches.end()) {
                     SetMeleeGraph(it->second, {});
                     meleeWatches.erase(it);
@@ -1044,9 +1102,9 @@ void RefreshMeleeWatches(bool full)
         auto& watch = it->second;
         Raw sample;
         SnapshotMelee(actor, nullptr, sample);
-        ObserveAttack(actor, sample);
-        const auto* process = actor->GetHighProcess();
+        const auto* process = SceneReady(actor) ? actor->GetHighProcess() : nullptr;
         const auto* attack = process ? process->attackData.get() : nullptr;
+        if (attack) CopyAttack(*attack, sample);
         using Flag = RE::AttackData::AttackFlag;
         watch.previous = watch.current;
         watch.current = MeleeGraphContext{Now(), sample.meleeFocus, sample.focusDistance, hands,
@@ -1170,28 +1228,53 @@ void RecordMeleeAttempt(Raw raw)
     Record(std::move(row));
 }
 
+// A distant teammate can be enumerated without a loaded model. Do not ask
+// their process for a display name, stats or ownership until it is attached.
+Json IdentityOnly(RE::Actor* actor)
+{
+    const auto id = actor->GetFormID();
+    auto* base = actor->GetActorBase();
+    Json row{{"id", id}, {"party", Team(actor)}, {"identity_only", true}};
+    if (id >= 0xFF000000u) {
+        if (base) row["base_id"] = base->GetFormID();
+        row["ref_handle"] = actor->GetHandle().native_handle();
+    }
+    if (!meter.KnowsActor(id) || id >= 0xFF000000u) row["name"] = Name(base);
+    return row;
+}
+
 Json Describe(RE::Actor* actor, RE::Actor* owner)
 {
-    return {{"id", actor->GetFormID()}, {"name", Name(actor)}, {"party", Team(actor) && !owner}, {"level", actor->GetLevel()},
+    Json row = {{"id", actor->GetFormID()}, {"name", Name(actor)}, {"party", Team(actor) && !owner}, {"level", actor->GetLevel()},
         {"max_health", actor->GetActorValueMax(AV::kHealth)}, {"owner", owner ? owner->GetFormID() : 0}};
+    if (actor->GetFormID() >= 0xFF000000u) {
+        if (const auto* base = actor->GetActorBase()) row["base_id"] = base->GetFormID();
+        row["ref_handle"] = actor->GetHandle().native_handle();
+        row["alive"] = !actor->IsDead() && actor->AsActorValueOwner()->GetActorValue(AV::kHealth) > 0;
+    }
+    if (actor->IsSummoned()) row["summoned"] = true;
+    return row;
 }
 
 // Some summons have a teammate flag but no commanding actor on their process.
 // The caster's active summon effect carries the exact spawned actor handle.
-void CollectSummons(RE::Actor* holder, std::map<Id, NativeActorEvidence>& summons)
+void CollectSummons(RE::Actor* holder, std::map<Id, NativeActorEvidence>& summons,
+    std::map<Id, NativeActorEvidence>& ended)
 {
-    if (!Team(holder) || !holder->Is3DLoaded()) return;
+    if (!SceneReady(holder)) return;
     auto* target = holder->AsMagicTarget();
     auto* list = target ? target->GetActiveEffectList() : nullptr;
     if (!list) return;
     for (auto* entry : *list) {
-        if (!entry || entry->flags.any(RE::ActiveEffect::Flag::kInactive, RE::ActiveEffect::Flag::kDispelled)) continue;
+        if (!entry) continue;
+        const bool dispelled = entry->flags.any(RE::ActiveEffect::Flag::kDispelled);
+        if (!dispelled && entry->flags.any(RE::ActiveEffect::Flag::kInactive)) continue;
         const auto* setting = entry->GetBaseObject();
         if (!setting || setting->GetArchetype() != RE::EffectArchetypes::ArchetypeID::kSummonCreature) continue;
         const auto* effect = skyrim_cast<RE::SummonCreatureEffect*>(entry);
         if (!effect || effect->caster.get().get() != holder) continue;
         if (const auto actor = effect->commandedActor.get(); actor && actor.get() != holder)
-            summons[actor->GetFormID()].Observe(holder->GetFormID());
+            (dispelled ? ended : summons)[actor->GetFormID()].Observe(holder->GetFormID());
     }
 }
 
@@ -1202,9 +1285,14 @@ void Sample(Time time, const std::vector<Raw>& batch, bool full)
     Json actors = Json::array(), edges = Json::array();
     std::set<Id> seen;
     std::set<Id> holders;
+    std::vector<Id> commanders;
     auto add = [&](RE::Actor* actor) {
         RE::NiPointer<RE::Actor> owner;
         for (unsigned i = 0; actor && i < 8 && seen.insert(actor->GetFormID()).second; ++i) {
+            if (!SceneReady(actor)) {
+                actors.push_back(IdentityOnly(actor));
+                break;
+            }
             auto next = actor->GetCommandingActor();
             if (Team(actor)) holders.insert(actor->GetFormID());
             actors.push_back(Describe(actor, next.get()));
@@ -1212,9 +1300,10 @@ void Sample(Time time, const std::vector<Raw>& batch, bool full)
             actor = owner.get();
         }
     };
-    auto scan = [&](RE::Actor* actor) {
+    auto scanReady = [&](RE::Actor* actor) {
+        if (!actor->IsInCombat() || actor->IsDead()) return;
         const auto target = actor->GetActorRuntimeData().currentCombatTarget.get();
-        if (!actor->IsInCombat() || actor->IsDead() || !target || target->IsDead()) return;
+        if (!SceneReady(target.get()) || target->IsDead()) return;
         const auto owner = actor->GetCommandingActor();
         if ((Team(actor) || Team(owner.get())) && !Team(target.get()) &&
             (target->IsHostileToActor(actor) || actor->IsHostileToActor(target.get()))) {
@@ -1229,7 +1318,7 @@ void Sample(Time time, const std::vector<Raw>& batch, bool full)
     };
     if (full) {
         add(player);
-        scan(player);
+        if (SceneReady(player)) scanReady(player);
         if (auto* processes = RE::ProcessLists::GetSingleton()) {
             // Actor handles include unloaded teammates in the lower process tiers.
             for (const auto* tier : {&processes->highActorHandles, &processes->middleHighActorHandles,
@@ -1237,31 +1326,78 @@ void Sample(Time time, const std::vector<Raw>& batch, bool full)
                 for (const auto& handle : *tier) {
                     if (auto actor = handle.get()) {
                         if (Team(actor.get())) add(actor.get());
-                        if (tier == &processes->highActorHandles) scan(actor.get());
+                        if (tier == &processes->highActorHandles && SceneReady(actor.get())) {
+                            const auto* process = actor->GetActorRuntimeData().currentProcess;
+                            if (process && process->middleHigh && !process->middleHigh->commandedActors.empty())
+                                commanders.push_back(actor->GetFormID());
+                            scanReady(actor.get());
+                        }
                     }
                 }
             }
         }
     }
     const auto addUnknown = [&](Id id) {
-        if (id && !seen.contains(id) && (full || !meter.KnowsActor(id))) {
-            if (auto* actor = RE::TESForm::LookupByID<RE::Actor>(id)) add(actor);
-            else seen.insert(id);
+        if (!id || seen.contains(id)) return;
+        const bool known = !full && meter.KnowsActor(id);
+        if (known && id < 0xFF000000u) return;
+        auto* actor = RE::TESForm::LookupByID<RE::Actor>(id);
+        if (known && actor) {
+            const auto* base = actor->GetActorBase();
+            if (!meter.NeedsIdentitySample(id, base ? base->GetFormID() : 0,
+                    actor->GetHandle().native_handle())) { seen.insert(id); return; }
         }
+        if (actor) add(actor);
+        else seen.insert(id);
     };
+    // A dispelled summon effect can disappear before the next full roster poll.
+    // Recheck the exact target on an unbound native zero, even if already known.
+    if (!full) for (const auto& raw : batch) {
+        if (raw.nativeHealthWrite && !raw.source && raw.before > 0 && raw.after == 0 &&
+            raw.target >= 0xFF000000u && !seen.contains(raw.target))
+            add(RE::TESForm::LookupByID<RE::Actor>(raw.target));
+    }
     for (const auto& raw : batch) {
         addUnknown(raw.source);
         if (!raw.source && !raw.healthSource.conflict) addUnknown(raw.healthSource.actor);
         addUnknown(raw.target);
     }
     if (!full && actors.empty()) return;
-    if (!full) for (const auto& [id, member] : meter.Roster()) holders.insert(id);
-    std::map<Id, NativeActorEvidence> summons;
-    for (const auto id : holders) CollectSummons(RE::TESForm::LookupByID<RE::Actor>(id), summons);
-    for (const auto& [id, evidence] : summons)
+    if (!full) for (const auto& [id, member] : meter.Roster()) holders.insert(member.RuntimeId());
+    // Restrict additional scans to the existing 500 ms poll and actual opponents.
+    // Never infer the summoner from proximity or simultaneous deaths.
+    std::map<Id, NativeActorEvidence> summons, ended, commands;
+    if (full && std::ranges::any_of(actors, [](const Json& row) {
+            return row.contains("summoned") && row.value("owner", 0u) == 0;
+        })) {
+        for (const auto& edge : edges) holders.insert(edge.at(1).get<Id>());
+        // A caster can switch targets before its summon does. Check the
+        // reverse handle list even when the caster has no current combat edge.
+        // Never dereference the process list's borrowed ActiveEffect pointer.
+        for (const auto id : commanders) {
+            const auto* holder = RE::TESForm::LookupByID<RE::Actor>(id);
+            const auto* process = SceneReady(holder) ? holder->GetActorRuntimeData().currentProcess : nullptr;
+            if (!process || !process->middleHigh) continue;
+            for (const auto& link : process->middleHigh->commandedActors) {
+                const auto pet = link.commandedActor.get();
+                if (!pet || pet.get() == holder || !seen.contains(pet->GetFormID()) || !SceneReady(pet.get()) || !pet->IsSummoned()) continue;
+                commands[pet->GetFormID()].Observe(id);
+                holders.insert(id);
+            }
+        }
+    }
+    for (const auto id : holders) CollectSummons(RE::TESForm::LookupByID<RE::Actor>(id), summons, ended);
+    for (const auto& [id, caster] : summons)
         if (!seen.contains(id) && (full || !meter.KnowsActor(id))) add(RE::TESForm::LookupByID<RE::Actor>(id));
     for (auto& row : actors) {
-        const auto it = summons.find(row.at("id").get<Id>());
+        const auto id = row.at("id").get<Id>();
+        const auto it = summons.find(id);
+        if (const auto link = commands.find(id); link != commands.end()) {
+            row["command_owner"] = link->second.actor;
+            if (link->second.conflict) row["summon_caster_conflict"] = true;
+        }
+        if (const auto gone = ended.find(id); gone != ended.end() && !gone->second.conflict && it == summons.end())
+            row["ended_caster"] = gone->second.actor;
         if (it == summons.end()) continue;
         row["summon_caster"] = it->second.actor;
         if (it->second.conflict) row["summon_caster_conflict"] = true;
@@ -1295,8 +1431,7 @@ Json Convert(const Raw& raw, const SourceHint* instance = nullptr)
     const Id sourceId = observedOnly || origin == ResourceOrigin::regeneration ? 0 : knownResource ? raw.target : attribution.actor;
     auto* source = sourceId ? RE::TESForm::LookupByID<RE::Actor>(sourceId) : nullptr;
     auto* target = RE::TESForm::LookupByID<RE::Actor>(raw.target);
-    const bool hostile = source && target && source != target &&
-        (source->IsHostileToActor(target) || target->IsHostileToActor(source));
+    const auto relation = PairRelation(source, target);
     Json action, ability;
     auto skill = TextRef("combat.skill.unknown");
     Id shout{};
@@ -1352,7 +1487,7 @@ Json Convert(const Raw& raw, const SourceHint* instance = nullptr)
         {"source_evidence", attribution.evidence},
         {"source_hint_seq", 0u}, {"group_effect", groupScorch ? raw.effect : 0u},
         {"target", raw.target}, {"av", av}, {"delta", delta}, {"cause", cause},
-        {"relation", hostile ? "hostile" : source && target ? "known_actor" : "unknown"},
+        {"relation", relation},
         {"skill", Locales().Resolve(skill)}, {"ability", Locales().Resolve(ability)}, {"action", Locales().Resolve(action)},
         {"skill_text", skill}, {"ability_text", ability}, {"action_text", action}, {"effect", raw.effect}, {"spell", raw.spell},
         {"weapon", 0u}, {"shout", shout},
@@ -1399,9 +1534,13 @@ Json Convert(const Raw& raw, const SourceHint* instance = nullptr)
         if (raw.combatPath) {
             row["source_evidence"] = "verified_module_write";
             row["resource_write_site"] = raw.combatPath->label;
+            row["resource_write_module"] = "valhallaCombat.dll";
+            row["resource_method_key"] = raw.combatPath->methodKey;
         } else if (const auto* rule = ExternalResourceAt(raw.resourceCaller)) {
             row["source_evidence"] = "verified_module_write";
             row["resource_write_site"] = rule->label;
+            row["resource_write_module"] = rule->module;
+            if (!rule->methodKey.empty()) row["resource_method_key"] = rule->methodKey;
         }
     }
     const bool runtimeAssigned = valueEvidence == EffectValueEvidence::runtimeNumeric &&
@@ -1433,12 +1572,12 @@ void SnapshotResources(Time time)
     if (!fight || (lastSnapshot && time - lastSnapshot < 250)) return;
     {
         std::scoped_lock lock(queueMutex);
-        if (queueSize || dropped) return;
+        if (!queue.empty() || dropped) return;
     }
     Json actors = Json::array();
     const auto add = [&](Id id) {
         auto* actor = RE::TESForm::LookupByID<RE::Actor>(id);
-        if (!actor || !actor->Is3DLoaded() || actor->IsDead()) return;
+        if (!SceneReady(actor) || actor->IsDead()) return;
         std::array<float, values.size()> current{}, maximum{};
         for (std::size_t i = 0; i < values.size(); ++i) {
             current[i] = actor->AsActorValueOwner()->GetActorValue(values[i]);
@@ -1447,12 +1586,13 @@ void SnapshotResources(Time time)
         }
         actors.push_back({{"id", id}, {"values", current}, {"maxima", maximum}});
     };
-    for (const auto& [id, actor] : meter.Roster()) add(id);
-    for (const auto& [id, enemy] : fight->enemies) add(id);
+    for (const auto& [id, actor] : meter.Roster()) add(actor.RuntimeId());
+    for (const auto& [id, enemy] : fight->enemies)
+        if (meter.ReportId(enemy.RuntimeId()) == id) add(enemy.RuntimeId());
     {
         // Keep settlements queued during sampling in the next checkpoint.
         std::scoped_lock lock(queueMutex);
-        if (queueSize || dropped) return;
+        if (!queue.empty() || dropped) return;
     }
     lastSnapshot = time;
     Record({{"type", "snapshot"}, {"t", time}, {"actors", std::move(actors)}});
@@ -1507,14 +1647,31 @@ HMODULE CaptureModuleFor(std::uintptr_t address);
 
 void RecordUnknownResourceModule(const Raw& raw, Json& settlement)
 {
-    if (!raw.resourceCaller || raw.channel != Channel::actorValue || (raw.av == AV::kHealth && raw.delta <= 0) ||
+    if (!raw.resourceCaller || raw.channel != Channel::actorValue || raw.delta == 0 ||
+        (raw.av == AV::kHealth && raw.delta < 0 && (raw.source || raw.effect || raw.spell || raw.healthSource.actor)) ||
         settlement.at("cause") != "unknown" ||
-        !meter.Roster().contains(raw.target)) return;
+        !meter.InParty(raw.target)) return;
 
+    // Delay health classification until pending script and native evidence is resolved.
+    if (raw.av == AV::kHealth) {
+        if (const auto* site = ExternalResourceAt(raw.resourceCaller); site && site->value == raw.av &&
+            ResourceDirectionMatches(site->origin, raw.requested) && ResourceDirectionMatches(site->origin, raw.delta)) {
+            settlement["resource_write_module"] = site->module;
+            settlement["resource_write_site"] = site->label;
+            settlement["resource_method"] = ResourceMeaning(site->origin).id;
+            if (!site->methodKey.empty()) settlement["resource_method_key"] = site->methodKey;
+            return;
+        }
+    }
+    // Game thread only. Cache negative lookups too, but never permanently exclude later callers.
     static std::unordered_map<std::uintptr_t, std::string> modules;
+    static std::array<std::uintptr_t, 256> insertions{};
+    static std::size_t nextSlot{};
     auto module = modules.find(raw.resourceCaller);
     if (module == modules.end()) {
-        if (modules.size() >= 256) return;
+        if (insertions[nextSlot]) modules.erase(insertions[nextSlot]);
+        insertions[nextSlot] = raw.resourceCaller;
+        nextSlot = (nextSlot + 1) % insertions.size();
         const auto owner = CaptureModuleFor(raw.resourceCaller);
         auto basename = owner && owner != GetModuleHandleW(nullptr) ? CaptureModuleBasename(owner) : std::string{};
         module = modules.try_emplace(raw.resourceCaller, std::move(basename)).first;
@@ -1542,6 +1699,7 @@ void ProbeUnknownResourceWrite(const Json& row, std::uintptr_t caller)
     if (!sample) return;
 
     auto* actor = RE::TESForm::LookupByID<RE::Actor>(target);
+    if (!SceneReady(actor)) actor = nullptr;
     const auto observedSpell = [actor](RE::MagicSystem::CastingSource hand) {
         const auto* caster = actor ? actor->GetMagicCaster(hand) : nullptr;
         return std::pair{caster && caster->currentSpell ? caster->currentSpell->GetFormID() : 0u,
@@ -1599,19 +1757,20 @@ void Drain(bool ending = false)
 {
     // Drain runs under meterMutex on the game thread; keep its capacity between polls.
     captureGameThread.store(GetCurrentThreadId(), std::memory_order_relaxed);
-    static std::vector<Raw> batch;
+    auto& batch = drainBuffer;
+    batch.clear();
     Time time{};
     unsigned loss{};
     {
         std::scoped_lock lock(queueMutex);
-        batch.assign(queue.begin(), queue.begin() + queueSize);
-        queueSize = 0;
+        batch.swap(queue);
         loss = std::exchange(dropped, 0);
         time = Now();
     }
     const auto stamp = batch.empty() ? time : batch.front().time;
     auto* player = RE::PlayerCharacter::GetSingleton();
-    if (!player || !player->GetParentCell()) {
+    const auto* playerCell = player ? player->GetParentCell() : nullptr;
+    if (!playerCell) {
         if (lastArea && !ending) Record({{"type","boundary"},{"t",stamp},{"reason","area_change"}});
         if (ending && !batch.empty()) Diagnostic(stamp, "session_end_batch_discarded", static_cast<unsigned>(batch.size()));
         lastArea = 0;
@@ -1622,7 +1781,7 @@ void Drain(bool ending = false)
         return;
     }
     const auto* world = player->GetWorldspace();
-    const auto area = world ? world->GetFormID() : player->GetParentCell()->GetFormID();
+    const auto area = world ? world->GetFormID() : playerCell->GetFormID();
     if (lastArea && area != lastArea) {
         if (!ending) Record({{"type", "boundary"}, {"t", stamp}, {"reason", "area_change"}});
         if (!batch.empty()) Diagnostic(stamp, "area_change_batch_discarded", static_cast<unsigned>(batch.size()));
@@ -1678,8 +1837,7 @@ void Drain(bool ending = false)
             if (raw.source) {
                 auto* source = RE::TESForm::LookupByID<RE::Actor>(raw.source);
                 auto* target = RE::TESForm::LookupByID<RE::Actor>(raw.target);
-                hint["hostile"] = source && target && source != target &&
-                    (source->IsHostileToActor(target) || target->IsHostileToActor(source));
+                hint["hostile"] = PairRelation(source, target) == "hostile";
             }
             if (raw.effect && raw.effect == v7.miraakLauncher) hint["launcher_application"] = true;
             if (raw.sourceRef && raw.sourceRef != raw.source) hint["caster_ref"] = raw.sourceRef;
@@ -1710,7 +1868,7 @@ void Drain(bool ending = false)
                 AddMeleeEvidence(row, raw);
                 auto* source = RE::TESForm::LookupByID<RE::Actor>(raw.source);
                 auto* target = RE::TESForm::LookupByID<RE::Actor>(raw.target);
-                row["hostile"] = source && target && (source->IsHostileToActor(target) || target->IsHostileToActor(source));
+                row["hostile"] = PairRelation(source, target) == "hostile";
                 row["weapon_contact"] = raw.weaponContact;
                 row["critical"] = raw.critical;
                 row["hit_flags"] = raw.hitFlags;
@@ -1775,9 +1933,9 @@ void Drain(bool ending = false)
             }
         }
         RecordUnknownResourceModule(raw, settlement);
-        if (compatibilitySamples && raw.resourceCaller && settlement.at("cause") == "unknown" && meter.Roster().contains(raw.target))
+        if (compatibilitySamples && raw.resourceCaller && settlement.at("cause") == "unknown" && meter.InParty(raw.target))
             LogUnknownCaller(raw);
-        if (resourceProbeEnabled && settlement.at("cause") == "unknown" && meter.Roster().contains(raw.target))
+        if (resourceProbeEnabled && settlement.at("cause") == "unknown" && meter.InParty(raw.target))
             settlement["_probe_caller"] = raw.resourceCaller;
         Record(std::move(settlement));
     }
@@ -1789,8 +1947,48 @@ void Drain(bool ending = false)
     if (resourceProbeEnabled) FlushResourceProbe(time);
 }
 
+void LogFinishedFights()
+{
+    static unsigned lastReported{};
+    const auto& history = meter.History();
+    if (history.empty() || history.back().id <= lastReported) return;
+    const auto count = [](const char* name) {
+        const auto& diagnostics = meter.Diagnostics();
+        const auto it = diagnostics.find(name);
+        return it == diagnostics.end() ? 0u : it->second;
+    };
+    for (const auto& fight : history) {
+        if (fight.id <= lastReported) continue;
+        unsigned contacts{}, swings{};
+        double damage{}, taken{}, healed{}, received{}, unknownEnemy{};
+        for (const auto& [id, member] : fight.members) {
+            contacts += member.contacts;
+            swings += member.swings;
+            damage += member.damage;
+            taken += member.taken;
+            healed += member.healing;
+            received += member.received;
+        }
+        for (const auto& [id, loss] : fight.unknownEnemyDamage) unknownEnemy += loss;
+        SKSE::log::info("[meter-fight] id={} reason={} duration_ms={} members={} enemies={} swings={} contacts={} "
+            "damage={:.2f} taken={:.2f} healing={:.2f} received={:.2f} unknown_enemy={:.2f} disputed={:.2f} "
+            "session_dropped={} session_detail_limit={} session_gaps={} session_invalid_time={} "
+            "session_dynamic_reused={} session_summon_unconfirmed={} session_summon_owner_down={} session_summon_dispelled={}",
+            fight.id, fight.reason, fight.end - fight.start, fight.members.size(), fight.enemies.size(), swings, contacts,
+            damage, taken, healed, received, unknownEnemy, fight.disputedDamage,
+            count("capture_queue_full"), count("detail_limit"), count("reconciliation_gap"), count("invalid_timestamp"),
+            count("dynamic_ref_reused"), count("summon_zero_unconfirmed"), count("summon_owner_down"), count("summon_effect_dispelled"));
+        if (fight.zeroSeen)
+            SKSE::log::info("[meter-summon] fight={} seen={} outside_party={} in_scope={} in_detail={} outside_samples={}",
+                fight.id, fight.zeroSeen, fight.zeroOutside, fight.zeroSeen - fight.zeroOutside, fight.zeroDetailed,
+                Json(fight.excludedZeros).dump());
+        lastReported = fight.id;
+    }
+}
+
 void CollectArchive(bool force = false)
 {
+    LogFinishedFights();
     if (!archive) return;
     archive->Collect(meter, Now(), StorageLimits(), force);
     static bool warned{};
@@ -1917,6 +2115,7 @@ void CALLBACK QueuePoll(PTP_CALLBACK_INSTANCE, void*, PTP_TIMER)
                 Drain(ending);
                 if (ending) {
                     SetThreadpoolTimer(pollTimer, nullptr, 0, 0);
+                    ClearMeleeWatches();
                     Record({{"type", "boundary"}, {"t", Now()}, {"reason", "session_ended"}});
                     if (archive) {
                         archive->WaitUntilIdle();
@@ -1934,8 +2133,9 @@ void CALLBACK QueuePoll(PTP_CALLBACK_INSTANCE, void*, PTP_TIMER)
                 if (!nativeMenuOpen.load(std::memory_order_acquire) && OverlayShown() && time >= nextHudSnapshot) {
                     nextHudSnapshot = time + 240;
                     const auto published = hudSnapshot.load(std::memory_order_acquire);
-                    hudSnapshot.store(std::make_shared<const HudSnapshot>(CaptureHudSnapshot(meter, captureSeats, healthWriteReady, published.get())),
-                        std::memory_order_release);
+                    if (!published || !ReuseIdleHud(meter, *published, captureSeats, healthWriteReady))
+                        hudSnapshot.store(std::make_shared<const HudSnapshot>(CaptureHudSnapshot(meter, captureSeats, healthWriteReady, published.get())),
+                            std::memory_order_release);
                 }
             }
             AdvanceJournalHistory();
@@ -1946,13 +2146,19 @@ void CALLBACK QueuePoll(PTP_CALLBACK_INSTANCE, void*, PTP_TIMER)
     });
 }
 
-bool StartPolling()
+bool PreparePolling()
 {
     if (!pollTimer) pollTimer = CreateThreadpoolTimer(QueuePoll, nullptr, nullptr);
     if (!pollTimer) {
         SKSE::log::error("{}", Locales().Get("log.capture.poll_timer_failed"));
         return false;
     }
+    return true;
+}
+
+bool StartPolling()
+{
+    if (!PreparePolling()) return false;
     // The worker dispatches engine access to SKSE's game thread.
     FILETIME now{};
     SetThreadpoolTimer(pollTimer, &now, 120, 15);
@@ -1968,20 +2174,6 @@ const RuntimeAudit* AuditFor(REL::Version version)
 {
     auto found = std::ranges::find(audits, version, &RuntimeAudit::version);
     return found == std::end(audits) ? nullptr : found;
-}
-
-template <class Hook>
-bool Attach(std::uintptr_t slot, std::uintptr_t expected)
-{
-    DWORD protection{};
-    auto* data = reinterpret_cast<void**>(slot);
-    if (!VirtualProtect(data, sizeof(*data), PAGE_READWRITE, &protection)) return false;
-    Hook::original = reinterpret_cast<decltype(Hook::original)>(expected);
-    const auto replaced = InterlockedCompareExchangePointer(data, reinterpret_cast<void*>(&Hook::Run),
-        reinterpret_cast<void*>(expected));
-    DWORD unused{};
-    VirtualProtect(data, sizeof(*data), protection, &unused);
-    return replaced == reinterpret_cast<void*>(expected);
 }
 
 bool ImagePage(std::uintptr_t address, std::uintptr_t base, std::size_t size, DWORD allowed)
@@ -2292,7 +2484,13 @@ bool VerifiedModuleWrite(std::uintptr_t base, std::uint32_t timestamp, std::uint
 
 std::optional<ExternalResourceSite> VerifyExternalResourceSite(const Json& row)
 {
-    if (!row.is_object() || row.size() != 7) return std::nullopt;
+    if (!row.is_object() || row.size() != (row.contains("method_key") ? 8 : 7)) return std::nullopt;
+    std::string methodKey;
+    if (const auto method = row.find("method_key"); method != row.end()) {
+        if (!method->is_string() || !ValidResourceKey(method->get_ref<const std::string&>(), "resource.method."))
+            return std::nullopt;
+        methodKey = method->get<std::string>();
+    }
     for (const auto key : {"module", "fingerprint", "av", "cause"}) {
         if (!row.contains(key) || !row.at(key).is_string()) return std::nullopt;
     }
@@ -2301,22 +2499,13 @@ std::optional<ExternalResourceSite> VerifyExternalResourceSite(const Json& row)
             return std::nullopt;
     }
     const auto& name = row.at("module").get_ref<const std::string&>();
-    if (name.size() < 5 || name.size() > 96 || !name.ends_with(".dll") ||
+    if (name.size() > 96 || !ValidModuleFilename(name) ||
         name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.") != std::string::npos)
         return std::nullopt;
     const auto& av = row.at("av");
-    const auto value = av == "magicka" ? AV::kMagicka : av == "stamina" ? AV::kStamina : AV::kNone;
-    const auto& cause = row.at("cause");
-    auto origin = ResourceOrigin::unknown;
-    if (value == AV::kMagicka) {
-        if (cause == "spell_cost") origin = ResourceOrigin::spellCost;
-        else if (cause == "spell_refund") origin = ResourceOrigin::spellRefund;
-        else if (cause == "spell_absorption") origin = ResourceOrigin::spellAbsorption;
-    } else if (value == AV::kStamina) {
-        if (cause == "sprint_cost") origin = ResourceOrigin::sprintCost;
-        else if (cause == "attack_cost") origin = ResourceOrigin::attackCost;
-        else if (cause == "dodge_cost") origin = ResourceOrigin::dodgeCost;
-    }
+    const auto value = av == "magicka" ? AV::kMagicka : av == "stamina" ? AV::kStamina :
+        av == "health" ? AV::kHealth : AV::kNone;
+    const auto origin = ExternalOrigin(av.get_ref<const std::string&>(), row.at("cause").get_ref<const std::string&>());
     if (origin == ResourceOrigin::unknown) return std::nullopt;
 
     const auto& hex = row.at("fingerprint").get_ref<const std::string&>();
@@ -2329,7 +2518,7 @@ std::optional<ExternalResourceSite> VerifyExternalResourceSite(const Json& row)
     const auto base = reinterpret_cast<std::uintptr_t>(GetModuleHandleA(name.c_str()));
     const auto rva = row.at("return_rva").get<std::uint32_t>();
     if (!VerifiedModuleWrite(base, row.at("timestamp"), row.at("image_size"), rva, fingerprint)) return std::nullopt;
-    return ExternalResourceSite{base + rva, value, origin, fmt::format("{}+{:#x}", name, rva)};
+    return ExternalResourceSite{base + rva, value, origin, fmt::format("{}+{:#x}", name, rva), name, std::move(methodKey)};
 }
 
 // Audited in the distributed Valhalla 1.3.2 image. A helper alone cannot
@@ -2355,8 +2544,10 @@ void LoadCombatResourcePaths()
         for (const auto& [parent, fingerprint, origin] : parentRules) {
             if (ResourceMeaning(origin).gain != bool(gain) ||
                 ResourceFingerprintAt(module, parent - resourceCallBefore) != fingerprint) continue;
+            combatPathAvailable[gain] = true;
             combatResourcePaths[count++] = {module + rva, module + parent, origin,
-                fmt::format("valhallaCombat.dll+{:#x}<-{:#x}", rva, parent)};
+                fmt::format("valhallaCombat.dll+{:#x}<-{:#x}", rva, parent),
+                std::string("resource.method.valhalla.") + ResourceMeaning(origin).id};
         }
     }
     SKSE::log::info("[compat] module=valhallaCombat.dll verified_stamina_paths={}/{}", count, parentRules.size());
@@ -2478,7 +2669,8 @@ bool AttachAuditedCall([[maybe_unused]] std::uintptr_t base, [[maybe_unused]] st
     const bool attached = PublishCallBlock(reinterpret_cast<volatile std::int64_t*>(block), before, *replacement);
     if (attached) FlushInstructionCache(process, reinterpret_cast<const void*>(block), callBlockSize);
     DWORD unused{};
-    VirtualProtect(reinterpret_cast<void*>(block), callBlockSize, protection, &unused);
+    if (!VirtualProtect(reinterpret_cast<void*>(block), callBlockSize, protection, &unused))
+        SKSE::log::error("[compat-attach] kind=call restore_failed rva={:#x} error={}", site-base, GetLastError());
     return attached || skip("call_changed_before_commit");
 #else
     return false;
@@ -2730,14 +2922,21 @@ unsigned InstallCapture()
     const auto install = [&]<SettlementSeat Seat, template <SettlementSeat> class Hook>() {
         constexpr auto index = Index(Seat);
         const auto& site = audit->sites[index];
-        const auto ok = originals[index] && Attach<Hook<Seat>>(base + site.slot, originals[index]);
-        if (ok) ++installed;
         const auto slot = base + site.slot;
+        const auto original = originals[index];
+        const auto result = original ? ReplaceCaptureSlot(base, slot, reinterpret_cast<void*>(original),
+            reinterpret_cast<void*>(&Hook<Seat>::Run), [original]() noexcept {
+                Hook<Seat>::original = reinterpret_cast<decltype(Hook<Seat>::original)>(original);
+            }) : SlotResult{};
+        const bool ok = result.installed;
+        if (ok) ++installed;
+        if (result.restoreError)
+            SKSE::log::error("[compat-attach] index={} restore_failed error={}", index, result.restoreError);
         const auto readable = slot % alignof(std::uintptr_t) == 0 && ImagePage(slot, base, sizeof(std::uintptr_t), readablePage);
         const auto callback = ok ? originals[index] : readable ? *reinterpret_cast<const std::uintptr_t*>(slot) : 0;
-        SKSE::log::info("[compat-seat] index={} slot_rva={:#x} native_rva={:#x} callback={} state={}",
+        SKSE::log::info("[compat-seat] index={} slot_rva={:#x} native_rva={:#x} callback={} state={} reason={} protect={:#x} error={}",
             index, site.slot, site.target, callback ? CaptureAddress(callback) : "unavailable",
-            ok ? "active" : originals[index] ? "attach_failed" : "validation_failed");
+            ok ? "active" : original ? "attach_failed" : "validation_failed", result.reason, result.protection, result.error);
     };
     install.template operator()<SettlementSeat::characterHealth, ObserveHealthDamage>();
     install.template operator()<SettlementSeat::playerHealth, ObserveHealthDamage>();
@@ -2801,6 +3000,16 @@ void StartCapture()
 {
     if (captureAttempted) return;
     captureAttempted = true;
+    // Never install process-lifetime hooks without a way to drain their output.
+    if (!PreparePolling()) { captureAttempted = false; return; }
+    try {
+        queue.reserve(captureCapacity);
+        drainBuffer.reserve(captureCapacity);
+    } catch (const std::bad_alloc&) {
+        captureAttempted = false;
+        SKSE::log::error("{}", Locales().Get("log.capture.buffer_failed"));
+        return;
+    }
     captureSeats = InstallCapture();
     captureReady = captureSeats != 0;
     if (!hudReady) SKSE::log::warn("{}", Locales().Get("log.hud.framework_missing"));
@@ -2825,9 +3034,7 @@ void StartCapture()
         Record({{"type", "header"}, {"schema", 1}, {"runtime", REL::Module::get().version().string()},
             {"capture_seats", captureSeats}, {"expected_capture_seats", captureSeatCount}, {"native_health_write", healthWriteReady},
             {"native_hit_data", hitDataReady}, {"native_regeneration", regenReturnAddress != 0}});
-        if (!healthWriteReady) Diagnostic(Now(), "native_health_write_unavailable");
-        if (captureSeats != captureSeatCount) Record({{"type", "diagnostic"},
-            {"reason", "capture_seats_skipped"}, {"count", captureSeatCount - captureSeats}});
+        meter.NoteCaptureStatus(captureSeats, captureSeatCount, healthWriteReady);
         if (!archive) SKSE::log::warn("{}", Locales().Get("log.archive.write_failed"));
         else CollectArchive();
     }
@@ -2870,7 +3077,7 @@ void Message(SKSE::MessagingInterface::Message* message)
             tracking.store(false);
             {
                 std::scoped_lock lock(queueMutex);
-                queueSize = 0;
+                queue.clear();
                 dropped = 0;
             }
             evidence.Clear();
@@ -2897,7 +3104,7 @@ void Message(SKSE::MessagingInterface::Message* message)
 SKSE_PLUGIN_VERSION = [] {
     SKSE::PluginVersionData metadata{};
     metadata.PluginName("SkyrimPartyMeter");
-    metadata.PluginVersion(REL::Version{0, 5, 0, 0});
+    metadata.PluginVersion(REL::Version{1, 0, 0, 0});
     // The loader skips CompatibleVersions when a version-independence flag
     // is set. This plugin audits specific executables on both sides of 1.6.629.
     metadata.versionIndependenceEx = 0;
@@ -2936,7 +3143,7 @@ SKSE_PLUGIN_LOAD(const SKSE::LoadInterface* skse)
         spdlog::set_default_logger(std::make_shared<spdlog::logger>("SkyrimPartyMeter", file));
         spdlog::flush_on(spdlog::level::info);
     }
-    SKSE::log::info("[compat-runtime] meter=0.5.0 runtime={} skse_packed={:#x}", runtime.string("."), skse->SKSEVersion());
+    SKSE::log::info("[compat-runtime] meter=1.0.0 runtime={} skse_packed={:#x}", runtime.string("."), skse->SKSEVersion());
     compatibilitySamples = runtime.minor() == 5 || runtime.minor() == 6;
     const auto addressLibraryName = (runtime >= REL::Version{1, 6, 0, 0} ? "versionlib-" : "version-") +
         runtime.string() + ".bin";

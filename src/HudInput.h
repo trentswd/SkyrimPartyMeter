@@ -40,33 +40,48 @@ constexpr bool HudModifiersMatch(unsigned required, bool ctrl, bool shift)
 
 enum class HudGesture { none, tap, hold };
 
+struct HudKeyFeedback {
+    float progress{};
+    bool tapFlash{};
+};
+
 class HudKeyGesture {
 public:
     static constexpr std::uint64_t holdMs = 250;
+    static constexpr std::uint64_t flashMs = 180;
+    HudKeyFeedback Feedback() const { return feedback; }
 
     HudGesture Update(bool down, bool allowed, std::uint64_t now)
     {
         if (!allowed) {
             state = down ? State::suppressed : State::idle;
+            feedback = {};
+            flashUntil = 0;
             return HudGesture::none;
         }
         if (!down) {
             const bool tapped = state == State::pressed && now - start < holdMs;
+            if (tapped) flashUntil = now + flashMs;
+            feedback = {0.F, now < flashUntil};
             state = State::idle;
             return tapped ? HudGesture::tap : HudGesture::none;
         }
         if (state == State::idle) {
+            flashUntil = 0;
             start = now;
             state = State::pressed;
         }
         if (state == State::pressed && now - start >= holdMs) state = State::holding;
+        feedback = {state == State::holding ? 1.F :
+            state == State::pressed ? static_cast<float>(now - start) / holdMs : 0.F, false};
         return state == State::holding ? HudGesture::hold : HudGesture::none;
     }
 
 private:
     enum class State { idle, suppressed, pressed, holding };
     State state{State::suppressed};
-    std::uint64_t start{};
+    std::uint64_t start{}, flashUntil{};
+    HudKeyFeedback feedback{};
 };
 
 }

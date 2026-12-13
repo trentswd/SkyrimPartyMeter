@@ -1,6 +1,6 @@
 {
   "name": "skyrim-party-meter",
-  "version-semver": "0.5.0",
+  "version-semver": "1.0.0",
   "builtin-baseline": "177e8175121536d414f405ed8b3099b325a42638",
   "dependencies": [
     "directxmath",

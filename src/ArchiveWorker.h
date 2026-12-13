@@ -39,6 +39,9 @@ private:
     std::deque<Job> pending;
     bool scheduled{};
     std::atomic_bool failed{};
+    // Only accessed by the serialized writer. A new work submission can continue the same fight.
+    unsigned prunedFight{};
+    bool prunedWithDetail{};
     unsigned lastFinished{}, lastCurrent{};
     Time nextCheckpoint{};
     std::size_t savedEvents{}, savedReconciliation{};
