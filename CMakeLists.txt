@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.26)
-project(SkyrimPartyMeter VERSION 1.1.0 LANGUAGES CXX ASM_MASM)
+project(SkyrimPartyMeter VERSION 1.1.1 LANGUAGES CXX ASM_MASM)
 
 set(PARTY_METER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}")
 include(cmake/Locales.cmake)

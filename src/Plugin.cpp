@@ -7,6 +7,7 @@
 #include "JournalExit.h"
 #include "MeleeAttempt.h"
 #include "CaptureChain.h"
+#include "RuntimeLayout.h"
 #include "HudSnapshot.h"
 #include "HudVisibility.h"
 #include "Localization.h"
@@ -20,6 +21,7 @@
 
 #include <RE/Skyrim.h>
 #include <SKSE/SKSE.h>
+#include <REL/Offset2ID.h>
 #include <Windows.h>
 #include "ArchiveWorker.h"
 #include "CaptureSlot.h"
@@ -3174,6 +3176,8 @@ std::uintptr_t Ready(const RuntimeAudit& audit, std::uintptr_t base, std::size_t
     return address;
 }
 
+#include "RuntimeValidation.inl"
+
 unsigned InstallCapture()
 {
     const auto* audit = AuditFor(REL::Module::get().version());
@@ -3183,7 +3187,7 @@ unsigned InstallCapture()
     const auto* image = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
     SKSE::log::info("[compat-image] timestamp={:#x} image_size={:#x} expected={:#x}/{:#x}", image->FileHeader.TimeDateStamp,
         image->OptionalHeader.SizeOfImage, audit->timestamp, audit->imageSize);
-    if (image->FileHeader.TimeDateStamp != audit->timestamp || image->OptionalHeader.SizeOfImage != audit->imageSize) {
+    if (!CompatibleImage(*audit,base,*image)) {
         SKSE::log::error("{}", Locales().Get("log.capture.exe_mismatch"));
         return 0;
     }
